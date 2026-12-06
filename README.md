@@ -83,3 +83,7 @@ sudo usbip detach -p <port>
 - [docs/architecture/](docs/architecture/): why it is built the way it is, and the limits of the USB host stack.
 - [docs/logs/](docs/logs/): measurements and test runs.
 - [AGENTS.md](AGENTS.md): how to work in this repository.
+
+## License
+
+Released under the [MIT License](LICENSE).
