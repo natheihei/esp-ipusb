@@ -1,0 +1,4 @@
+dependencies:
+  # The USB host stack is no longer part of ESP-IDF itself (since v6).
+  espressif/usb:
+    version: "^1.0.0"

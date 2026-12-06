@@ -1,0 +1,86 @@
+
+=== [23:15:20] 0. Starting point
+detaching 30b7:1001, left attached by an earlier run
+usbip: info: Port 1 is now detached!
+
+  PASS  board lists wheelbase and pedals, nothing attached
+
+=== [23:15:27] 1. Attach both
+  PASS  wheelbase appears on the PC
+  PASS  pedals appear on the PC
+
+=== [23:15:29] 2. Open and close each device three times (cancels the transfer in flight each time)
+  PASS  wheelbase still attached
+  PASS  pedals still attached
+
+=== [23:15:43] 3. Clean detach and re-attach of the wheelbase
+usbip: info: Port 0 is now detached!
+
+  PASS  wheelbase leaves the PC
+  PASS  pedals unaffected
+  PASS  wheelbase attaches again
+
+=== [23:15:51] 4. Unplug one device while attached
+  PASS  both attached before unplugging
+
+>>> [23:15:51] Unplug ONLY the pedals' USB cable from the hub (leave the wheelbase cable alone)
+>>> then press Enter     [23:16:00] continuing
+  PASS  pedals leave the PC
+  PASS  board no longer lists the pedals
+  PASS  wheelbase unaffected
+
+=== [23:16:02] 5. Plug it back in
+
+>>> [23:16:02] Plug the pedals back into the SAME hub port
+>>> then press Enter     [23:16:06] continuing
+  PASS  board lists the pedals again
+  PASS  pedals attach again
+  PASS  wheelbase attached (re-attached if it had dropped)
+
+=== [23:16:07] 6. Unplug the whole hub from the board while both are attached
+  PASS  both attached before unplugging the hub
+
+>>> [23:16:07] Unplug the HUB's cable from the ESP32 board's USB port
+>>> then press Enter     [23:16:17] continuing
+  PASS  wheelbase leaves the PC
+  PASS  pedals leave the PC
+  PASS  board is still up and answering
+  PASS  board lists neither device
+
+=== [23:16:17] 7. Plug the hub back in
+
+>>> [23:16:17] Plug the hub back into the ESP32 board's USB port
+>>> then press Enter     [23:16:27] continuing
+  PASS  board lists the wheelbase again
+  PASS  board lists the pedals again
+  PASS  wheelbase attaches again
+  PASS  pedals attach again
+
+=== [23:16:28] 8. Input still arrives after all that
+
+>>> [23:16:28] Get ready to turn the WHEEL back and forth for 5 seconds
+>>> then press Enter     [23:16:33] continuing
+SIMAGIC SIMAGIC Alpha Mini (/dev/input/event3): keep it moving for 5 s ...
+reports: 598  (152 per second while moving)
+gap between reports, ms:
+  median  5.29
+     90%  9.72
+     99%  26.98
+   99.9%  33.75
+     max  33.75
+  PASS  wheelbase reports arrive
+
+>>> [23:16:38] Get ready to pump a PEDAL for 5 seconds
+>>> then press Enter     [23:16:41] continuing
+Heusinkveld Heusinkveld Sim Pedals Sprint (/dev/input/event30): keep it moving for 5 s ...
+reports: 601  (129 per second while moving)
+gap between reports, ms:
+  median  6.17
+     90%  11.78
+     99%  23.96
+   99.9%  40.70
+     max  40.70
+  PASS  pedal reports arrive
+
+=== [23:16:52] Result: 26 passed, 0 failed. Both devices are left attached.
+Logs: logs/robustness-20261205-231520/pc.log and logs/robustness-20261205-231520/board.log
