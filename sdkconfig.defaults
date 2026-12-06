@@ -1,0 +1,17 @@
+# Board: ESP32-S3-N16R8 (16 MB flash, 8 MB octal PSRAM).
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
+# PSRAM holds large transfers on their way to or from the network. malloc()
+# puts allocations above 16 KB there by default.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+
+# 1 ms scheduler tick instead of 10 ms.
+CONFIG_FREERTOS_HZ=1000
+
+# Devices sit behind an external hub. The filter callback is how a second hub
+# behind it is turned away (enum_filter_cb in main/usbh.c).
+CONFIG_USB_HOST_HUBS_SUPPORTED=y
+CONFIG_USB_HOST_ENABLE_ENUM_FILTER_CALLBACK=y
