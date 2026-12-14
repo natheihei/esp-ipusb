@@ -11,13 +11,15 @@ Make the USB devices behind a hub appear on a PC as if plugged into it, over the
 - **Standard USB/IP, no custom client.** The board speaks USB/IP v1.1.1 on TCP port 3240. Linux attaches with the stock `usbip` tool and `vhci-hcd`; Windows will use usbip-win2. The wire format is therefore a contract with clients we do not control and must not be changed.
 - **One TCP connection per exported device.** USB/IP works this way anyway. It means devices never queue behind each other: a slow transfer on one does not delay another.
 - **The board owns the hub and exports each device behind it.** The hub itself is not exported.
-- **Wi-Fi and lwIP on core 0, everything USB on core 1.** Core 0 is where ESP-IDF runs its network tasks by default. The USB host task, the USB client task, the listener and the per-device session tasks are pinned to core 1, so a busy radio does not delay a transfer callback.
-- **The transport is replaceable.** The USB/IP server only uses lwIP sockets. Wi-Fi comes first; a W5500 over SPI replaces it later without touching the server.
+- **Network and lwIP on core 0, everything USB on core 1.** Core 0 runs the W5500 RX task (`ETH_MAC_FLAG_PIN_TO_CORE`), Wi-Fi (when selected), and lwIP (`CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y`). The USB host task, the USB client task, the listener and the per-device session tasks are pinned to core 1, so network work does not delay a transfer callback.
+- **The transport is replaceable.** The USB/IP server only uses lwIP sockets. Compile-time Kconfig (`CONFIG_IPUSB_NET_ETH` / `CONFIG_IPUSB_NET_WIFI`) switches between W5500 SPI Ethernet and Wi-Fi inside `main/net.c` without touching the server.
 
 ## Latency rules
 
 Each of these was chosen to remove a wait. Keep them when changing the code.
 
+- W5500 Ethernet runs on SPI2's native IOMUX pins at 40 MHz, holds the SPI2 bus permanently (`spi_device_acquire_bus`, sole device on the bus), uses `SPI_TRANS_USE_TXDATA`/`SPI_TRANS_USE_RXDATA` for `<= 4`-byte register accesses, and overrides `espressif/wiznet_common`'s `INTLEVEL` (`0xFFFF` / ~1.75 ms hold-off) to `0x0180` (~10 µs).
+- Firmware is built with `-O2` (`CONFIG_COMPILER_OPTIMIZATION_PERF=y`), which roughly halves ESP-IDF `spi_master` per-call overhead.
 - Wi-Fi power save is off (`WIFI_PS_NONE`). With it on, the radio sleeps between beacons and adds tens of milliseconds.
 - `TCP_NODELAY` on every session socket, and each reply goes out as one `send()` of header plus data, so nothing waits for a second segment.
 - Transfers are allocated once per endpoint when a device is attached, not per request.
