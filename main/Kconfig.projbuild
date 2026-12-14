@@ -1,0 +1,17 @@
+menu "esp-ipusb"
+
+    choice IPUSB_NET_TRANSPORT
+        prompt "Network transport"
+        default IPUSB_NET_ETH
+        help
+            Choose whether the USB/IP server runs over W5500 SPI Ethernet
+            or Wi-Fi.
+
+        config IPUSB_NET_ETH
+            bool "W5500 SPI Ethernet"
+
+        config IPUSB_NET_WIFI
+            bool "Wi-Fi station"
+    endchoice
+
+endmenu
