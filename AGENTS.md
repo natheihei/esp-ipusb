@@ -13,8 +13,8 @@ Build order, with what is done:
 3. ~~Bulk transfers: mount a thumb drive~~
 4. ~~Interrupt transfers on the real rig, measured against a direct connection~~
 5. ~~Detach, unplug and re-attach on the real rig~~
-6. **Next: W5500 Ethernet** in place of Wi-Fi, then measure again.
-7. Windows (usbip-win2), including force feedback.
+6. ~~W5500 Ethernet in place of Wi-Fi, measured~~ (compile-time switch `CONFIG_IPUSB_NET_ETH` / `CONFIG_IPUSB_NET_WIFI`; Ethernet robustness run still to do).
+7. **Next: Windows (usbip-win2)**, including force feedback.
 
 Never exercised: a stalled bulk or interrupt endpoint, and interrupt OUT (force feedback). The results so far are in `docs/logs/`.
 
@@ -25,7 +25,8 @@ Run every command from the repository root.
 | Path | Role | Key commands |
 | --- | --- | --- |
 | `main/` | The firmware. `main.c` starts the three parts below. | `idf.py build`, `idf.py -p /dev/ttyACM0 flash` |
-| `main/net.c` | Brings the network up: Wi-Fi station, power save off, reconnects forever. | |
+| `main/net.c` | Brings the network up: W5500 SPI Ethernet (`CONFIG_IPUSB_NET_ETH`, default) or Wi-Fi station (`CONFIG_IPUSB_NET_WIFI`, power save off, reconnects forever). | |
+| `main/Kconfig.projbuild` | Compile-time transport choice (`CONFIG_IPUSB_NET_ETH` / `CONFIG_IPUSB_NET_WIFI`). | |
 | `main/usbh.c` | USB host task, and the client task that keeps the table of devices behind the hub. Reserves a device for one network client. | |
 | `main/usbip.c` | The USB/IP server: listener, one session per attached device, transfers. | |
 | `main/secrets.h` | Wi-Fi name and password. Local, ignored by git, made from `secrets.example.h`. | |
@@ -33,7 +34,7 @@ Run every command from the repository root.
 | `tools/report_rate.py` | On the PC: gaps between an input device's reports while it is moving. | `python3 tools/report_rate.py simagic 10` |
 | `tools/robustness_test.sh` | On the PC: guided detach and unplug run with PASS/FAIL checks. A person has to start it (it needs `sudo` and asks them to unplug things). | `tools/robustness_test.sh [board ip]` |
 | `sdkconfig.defaults` | The configuration to edit. | |
-| `dependencies.lock` | Pins the USB host stack version. Generated, but committed. | |
+| `dependencies.lock` | Pins the managed component versions (`espressif/usb`, `espressif/w5500`). Generated, but committed. | |
 | `docs/` | See "Documentation" below. | |
 | `logs/` | Raw output of test runs. Ignored by git. | |
 | `build/`, `managed_components/`, `sdkconfig` | Generated. Ignored by git. | |
@@ -63,13 +64,13 @@ sudo usbip detach -p 0
 
 - `serial_log.py` needs pyserial, which the ESP-IDF Python environment has. `report_rate.py` and `robustness_test.sh` use the system's `python3` and `bash`.
 - After changing `sdkconfig.defaults`, delete `sdkconfig` so it is regenerated. Or use `idf.py menuconfig` and then `idf.py save-defconfig`.
-- The board logs its address as `net: Wi-Fi up, address ...`.
+- The board logs its address as `net: Ethernet up, address ...` (or `net: Wi-Fi up, address ...`).
 
 ## Boundaries
 
 - **`net.c` is the only file that knows the transport.** `usbip.c` uses lwIP sockets and nothing from Wi-Fi. The switch to W5500 Ethernet belongs in `net.c` and must not reach into the server.
 - **`usbh.c` owns the devices.** It opens, closes, claims and releases them and keeps the device table. `usbip.c` gets a device only through `usbh_export` and gives it back with `usbh_unexport`; in between it submits transfers on that device and never opens or closes one.
-- **Wi-Fi and lwIP run on core 0, every USB and USB/IP task on core 1.** Pin new tasks accordingly.
+- **Network (W5500 / Wi-Fi) and lwIP run on core 0, every USB and USB/IP task on core 1.** Pin new tasks accordingly.
 - **The wire format is not ours to change.** Clients are the stock Linux `usbip` and, later, usbip-win2.
 - **`tools/` runs on the PC**, never on the board, and shares no code with `main/`.
 
@@ -97,6 +98,6 @@ sudo usbip detach -p 0
 ## This development machine
 
 - `sudo` asks for a password, so an agent cannot run the `sudo` lines. Give them to the user to run, with full paths.
-- The PC is wired on `192.168.86.0/24`. The board last got `192.168.86.37` over Wi-Fi.
+- The PC is wired on `192.168.86.0/24`. The board last got `192.168.86.56` over Ethernet (`192.168.86.37` over Wi-Fi).
 - There is no `lsusb`; read `/sys/bus/usb/devices/` instead. `usbip` is usbip-utils 2.0.
 - Serial access works because the user is in the `uucp` group.

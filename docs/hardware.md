@@ -13,8 +13,23 @@ ESP32-S3-N16R8 dev board (16 MB flash, 8 MB octal PSRAM) with two USB-C ports:
 
 ## Network
 
-- Wi-Fi, 2.4 GHz only (the ESP32-S3 has no 5 GHz radio). The board joins as a station with the hostname `esp-ipusb`.
-- A W5500 SPI Ethernet module is planned as the transport that replaces Wi-Fi. Not wired yet.
+The transport is selected at compile time (`CONFIG_IPUSB_NET_ETH` by default, or `CONFIG_IPUSB_NET_WIFI`), with the hostname `esp-ipusb`:
+
+- **Ethernet (default):** A USR-ES1 / mini W5500 SPI Ethernet module (2×6 header) wired to SPI2's native IOMUX pins at 40 MHz. **This module has no onboard 3.3 V regulator: connect `V` to `3V3`, never to `5V`.**
+
+| W5500 pin | ESP32-S3 pin | Signal |
+| --- | --- | --- |
+| `V` | `3V3` | 3.3 V power |
+| `G` | `GND` | Ground |
+| `RST` | GPIO 9 | Hardware reset (active low) |
+| `CS` | GPIO 10 | SPI2 CS |
+| `MO` | GPIO 11 | SPI2 MOSI |
+| `SCK` | GPIO 12 | SPI2 SCLK |
+| `MI` | GPIO 13 | SPI2 MISO |
+| `INT` | GPIO 14 | Interrupt (active low) |
+| `NC` | *(unconnected)* | Not connected |
+
+- **Wi-Fi (optional):** 2.4 GHz only (the ESP32-S3 has no 5 GHz radio), configured via `main/secrets.h`.
 
 ## Target rig
 
