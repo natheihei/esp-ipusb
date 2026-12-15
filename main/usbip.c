@@ -601,11 +601,12 @@ static void handle_unlink(session_t *s, const wire_hdr_t *h)
         endpoint_t *ep = &s->ep[i];
         if (ep->active && ep->active->seqnum == target && !ep->active->unlinked) {
             // The callback answers once the stack lets go of the transfer.
-            // Control transfers cannot be cancelled; they just finish.
             ep->active->unlinked = true;
             ep->active->unlink_seqnum = seqnum;
             s->n_unlinked++;
-            if (ep->addr != 0) {
+            if (ep->addr == 0) {
+                usbh_cancel_ep0(s->dev.hdl);
+            } else {
                 usb_host_endpoint_halt(s->dev.hdl, ep->addr);
                 usb_host_endpoint_flush(s->dev.hdl, ep->addr);
             }
@@ -667,8 +668,11 @@ static void sessions_set(session_t *from, session_t *to)
 // transfer rate, independent of what the PC's input layer filters out.
 static void stats_task(void *arg)
 {
+    uint32_t stall_periods = 0;
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(STATS_PERIOD_S * 1000));
+        bool any_stalled = false;
+        const char *stalled_busid = NULL;
         xSemaphoreTake(s_sessions_lock, portMAX_DELAY);
         for (int i = 0; i < USBH_MAX_DEVICES; i++) {
             session_t *s = s_sessions[i];
@@ -697,9 +701,31 @@ static void stats_task(void *arg)
             }
             if (n) {
                 ESP_LOGI(TAG, "%s last %d s:%s", s->dev.busid, STATS_PERIOD_S, line);
+            } else if (s->in_flight > 0) {
+                any_stalled = true;
+                stalled_busid = s->dev.busid;
+                ESP_LOGE(TAG, "%s STALLED (%ds): in_flight=%d", s->dev.busid, STATS_PERIOD_S, s->in_flight);
+                for (int k = 0; k < s->num_eps; k++) {
+                    endpoint_t *ep = &s->ep[k];
+                    if (ep->active) {
+                        ESP_LOGE(TAG, "  ep%02x active seq=%u in=%d len=%u done=%u unlinked=%d",
+                                 ep->addr, (unsigned)ep->active->seqnum, (int)ep->active->in,
+                                 (unsigned)ep->active->length, (unsigned)ep->active->done,
+                                 (int)ep->active->unlinked);
+                    }
+                }
             }
         }
         xSemaphoreGive(s_sessions_lock);
+
+        if (any_stalled) {
+            if (stall_periods == 0 || (stall_periods % 6) == 0) {
+                usbh_dump_debug(stalled_busid);
+            }
+            stall_periods++;
+        } else {
+            stall_periods = 0;
+        }
     }
 }
 
@@ -758,9 +784,13 @@ static void session_close(session_t *s)
             ep->head = next;
         }
         ep->tail = NULL;
-        if (ep->active && ep->addr != 0) {
-            usb_host_endpoint_halt(s->dev.hdl, ep->addr);
-            usb_host_endpoint_flush(s->dev.hdl, ep->addr);
+        if (ep->active) {
+            if (ep->addr == 0) {
+                usbh_cancel_ep0(s->dev.hdl);
+            } else {
+                usb_host_endpoint_halt(s->dev.hdl, ep->addr);
+                usb_host_endpoint_flush(s->dev.hdl, ep->addr);
+            }
         }
     }
     xSemaphoreGive(s->lock);
@@ -770,9 +800,9 @@ static void session_close(session_t *s)
     }
     close(s->sock);
     if (s->in_flight > 0) {
-        // The stack still owns a transfer (a control request the device never
-        // answered). Freeing anything now would be a use-after-free, so the
-        // device stays reserved until the board is reset.
+        // The stack still owns a transfer that failed to cancel. Freeing
+        // anything now would be a use-after-free, so the device stays reserved
+        // until the board is reset.
         ESP_LOGE(TAG, "%s: %d transfer(s) never finished; device stays reserved",
                  s->dev.busid, s->in_flight);
         return;

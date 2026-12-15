@@ -51,3 +51,10 @@ esp_err_t usbh_export(const char *busid, usbh_gone_cb_t gone_cb, void *arg, usbh
 
 // Gives a device back. No transfer of its may still be in flight.
 void usbh_unexport(const usbh_device_t *dev);
+
+// Cancels any in-flight control transfer on a device's default endpoint (EP0)
+// and clears the pipe so subsequent control transfers can proceed.
+esp_err_t usbh_cancel_ep0(usb_device_handle_t dev_hdl);
+
+// Dumps DWC2 host controller registers, channel qTDs, and USB task counters.
+void usbh_dump_debug(const char *reason);
