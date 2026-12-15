@@ -14,9 +14,9 @@ Build order, with what is done:
 4. ~~Interrupt transfers on the real rig, measured against a direct connection~~
 5. ~~Detach, unplug and re-attach on the real rig~~
 6. ~~W5500 Ethernet in place of Wi-Fi, measured~~ (compile-time switch `CONFIG_IPUSB_NET_ETH` / `CONFIG_IPUSB_NET_WIFI`; Ethernet robustness run still to do).
-7. **Next: Windows (usbip-win2)**, including force feedback.
+7. ~~Windows (usbip-win2), including force feedback and SimPro Manager~~.
 
-Never exercised: a stalled bulk or interrupt endpoint, and interrupt OUT (force feedback). The results so far are in `docs/logs/`.
+Never exercised: a stalled bulk or interrupt endpoint. The results so far are in `docs/logs/`.
 
 ## Directory index
 

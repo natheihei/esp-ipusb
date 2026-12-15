@@ -4,8 +4,13 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "esp_attr.h"
+#include "esp_cpu.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
+#include "hal/usb_dwc_hal.h"
 #include "usb/usb_host.h"
+#include "hcd.h"
 
 #include "usbh.h"
 
@@ -35,6 +40,155 @@ static SemaphoreHandle_t s_lock;            // guards s_slots
 static slot_t s_slots[USBH_MAX_DEVICES];
 static uint8_t s_new_addrs[USBH_MAX_DEVICES];
 static int s_new_count;
+
+// ------------------------------------------------ stack workarounds (1.6.1)
+//
+// Two gaps in espressif/usb 1.6.1 + ESP32-S3 DWC2 HAL, bridged via linker
+// --wrap so managed_components/ and ESP-IDF stay unmodified:
+//   1. usb_host_endpoint_halt/flush/clear reject EP0 (check_ep_addr >= 1), so
+//      we track each device's default HCD pipe to cancel hung control URBs.
+//   2. Activating an interrupt channel across a 1 ms frame boundary can stall
+//      the ESP32-S3 DWC2 controller (espressif/esp-usb#627); wait out the
+//      +/-20 us window around the boundary before enabling the channel.
+
+#define EP0_PIPE_SLOTS (USBH_MAX_DEVICES + 4)
+
+typedef struct {
+    usb_device_handle_t dev_hdl;
+    hcd_pipe_handle_t pipe_hdl;
+} ep0_pipe_entry_t;
+
+static portMUX_TYPE s_ep0_mux = portMUX_INITIALIZER_UNLOCKED;
+static ep0_pipe_entry_t s_ep0_pipes[EP0_PIPE_SLOTS];
+
+static volatile uint32_t s_frame_guard_waits;
+static volatile uint32_t s_frame_guard_timeouts;
+static volatile uint32_t s_chan_activates;
+static volatile uint32_t s_host_loops;
+static volatile uint32_t s_client_loops;
+
+extern esp_err_t __real_hcd_pipe_alloc(hcd_port_handle_t port_hdl,
+                                       const hcd_pipe_config_t *pipe_config,
+                                       hcd_pipe_handle_t *pipe_hdl);
+extern esp_err_t __real_hcd_pipe_free(hcd_pipe_handle_t pipe_hdl);
+
+esp_err_t __wrap_hcd_pipe_alloc(hcd_port_handle_t port_hdl,
+                                const hcd_pipe_config_t *pipe_config,
+                                hcd_pipe_handle_t *pipe_hdl)
+{
+    esp_err_t err = __real_hcd_pipe_alloc(port_hdl, pipe_config, pipe_hdl);
+    if (err == ESP_OK && pipe_config != NULL && pipe_config->ep_desc == NULL &&
+            pipe_config->context != NULL && pipe_hdl != NULL && *pipe_hdl != NULL) {
+        portENTER_CRITICAL(&s_ep0_mux);
+        for (int i = 0; i < EP0_PIPE_SLOTS; i++) {
+            if (s_ep0_pipes[i].pipe_hdl == NULL) {
+                s_ep0_pipes[i].dev_hdl = (usb_device_handle_t)pipe_config->context;
+                s_ep0_pipes[i].pipe_hdl = *pipe_hdl;
+                break;
+            }
+        }
+        portEXIT_CRITICAL(&s_ep0_mux);
+    }
+    return err;
+}
+
+esp_err_t __wrap_hcd_pipe_free(hcd_pipe_handle_t pipe_hdl)
+{
+    if (pipe_hdl != NULL) {
+        portENTER_CRITICAL(&s_ep0_mux);
+        for (int i = 0; i < EP0_PIPE_SLOTS; i++) {
+            if (s_ep0_pipes[i].pipe_hdl == pipe_hdl) {
+                s_ep0_pipes[i].dev_hdl = NULL;
+                s_ep0_pipes[i].pipe_hdl = NULL;
+                break;
+            }
+        }
+        portEXIT_CRITICAL(&s_ep0_mux);
+    }
+    return __real_hcd_pipe_free(pipe_hdl);
+}
+
+// Waits in IRAM until HFNUM.FRREM is outside the [~83 us pre-SOF, 25 us post-SOF]
+// hazard window where a 64-byte full-speed transaction (~55 us) or SOF periodic
+// frame-list / qTD prefetch overlaps channel enable/disable on ESP32-S3 DWC2.
+static inline void IRAM_ATTR dwc2_wait_safe_frame_window(void)
+{
+    usb_dwc_dev_t *hw = USB_DWC_LL_GET_HW(0);
+    uint32_t hfir = hw->hfir_reg.frint;
+    if (hfir < 100u) {
+        return;
+    }
+    uint32_t lo = hfir / 12u;               // ~83.3 us before SOF (4000 ticks @ 48 MHz)
+    uint32_t hi = hfir - (hfir / 40u);      // 25.0 us after SOF  (46800 ticks @ 48 MHz)
+    uint32_t frrem = usb_dwc_ll_hfnum_get_frame_time_rem(hw);
+    if (frrem < lo || frrem > hi) {
+        s_frame_guard_waits++;
+        uint32_t start = esp_cpu_get_cycle_count();
+        const uint32_t max_cycles = (uint32_t)CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ * 140u;
+        uint32_t iter = 0;
+        while (frrem < lo || frrem > hi) {
+            if ((uint32_t)(esp_cpu_get_cycle_count() - start) >= max_cycles || ++iter >= 4096u) {
+                s_frame_guard_timeouts++;
+                break;
+            }
+            frrem = usb_dwc_ll_hfnum_get_frame_time_rem(hw);
+        }
+    }
+}
+
+void IRAM_ATTR __wrap_usb_dwc_hal_chan_activate(usb_dwc_hal_chan_t *chan_obj,
+                                                void *xfer_desc_list,
+                                                int desc_list_len,
+                                                int start_idx)
+{
+    HAL_ASSERT(!chan_obj->flags.active);
+    usb_dwc_ll_hctsiz_set_dopng(chan_obj->regs, false);
+    usb_dwc_ll_hcdma_set_qtd_list_addr(chan_obj->regs, xfer_desc_list, start_idx);
+    usb_dwc_ll_hctsiz_set_qtd_list_len(chan_obj->regs, desc_list_len);
+
+    // Guard ALL channel types (CTRL, BULK, INTR, ISOC) completely in IRAM
+    // immediately before setting HCCHAR.ChEna = 1 (zero flash calls in between).
+    dwc2_wait_safe_frame_window();
+
+    usb_dwc_ll_hcchar_enable_chan(chan_obj->regs);
+    chan_obj->flags.active = 1;
+    s_chan_activates++;
+}
+
+bool IRAM_ATTR __wrap_usb_dwc_hal_chan_request_halt(usb_dwc_hal_chan_t *chan_obj)
+{
+    if (chan_obj->flags.active) {
+        dwc2_wait_safe_frame_window();
+        usb_dwc_ll_hcchar_disable_chan(chan_obj->regs);
+        chan_obj->flags.halt_requested = 1;
+        return false;
+    }
+    return true;
+}
+
+esp_err_t usbh_cancel_ep0(usb_device_handle_t dev_hdl)
+{
+    hcd_pipe_handle_t pipe_hdl = NULL;
+    portENTER_CRITICAL(&s_ep0_mux);
+    for (int i = 0; i < EP0_PIPE_SLOTS; i++) {
+        if (s_ep0_pipes[i].dev_hdl == dev_hdl && s_ep0_pipes[i].pipe_hdl != NULL) {
+            pipe_hdl = s_ep0_pipes[i].pipe_hdl;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&s_ep0_mux);
+
+    if (pipe_hdl == NULL) {
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    esp_err_t err = hcd_pipe_command(pipe_hdl, HCD_PIPE_CMD_HALT);
+    if (err == ESP_OK) {
+        hcd_pipe_command(pipe_hdl, HCD_PIPE_CMD_FLUSH);
+        err = hcd_pipe_command(pipe_hdl, HCD_PIPE_CMD_CLEAR);
+    }
+    return err;
+}
 
 // "1-1" for the device on the root port, "1-1.3" for port 3 of that hub: the
 // naming Linux uses, and what a USB/IP client asks for.
@@ -231,7 +385,8 @@ static void client_task(void *arg)
     ESP_LOGI(TAG, "waiting for devices");
 
     while (1) {
-        usb_host_client_handle_events(s_client, portMAX_DELAY);
+        usb_host_client_handle_events(s_client, pdMS_TO_TICKS(1000));
+        s_client_loops++;
         close_gone_devices();
         for (int i = 0; i < s_new_count; i++) {
             open_device(s_new_addrs[i]);
@@ -279,7 +434,8 @@ static void host_task(void *arg)
 
     while (1) {
         uint32_t flags;
-        usb_host_lib_handle_events(portMAX_DELAY, &flags);
+        usb_host_lib_handle_events(pdMS_TO_TICKS(1000), &flags);
+        s_host_loops++;
     }
 }
 
@@ -366,6 +522,59 @@ void usbh_unexport(const usbh_device_t *dev)
         }
     }
     xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "frame guard: %u waits, %u timeouts",
+             (unsigned)s_frame_guard_waits, (unsigned)s_frame_guard_timeouts);
     // If it was unplugged meanwhile, let the client task close it now.
     usb_host_client_unblock(s_client);
+}
+
+void usbh_dump_debug(const char *reason)
+{
+    usb_dwc_dev_t *hw = USB_DWC_LL_GET_HW(0);
+    const volatile uint32_t *raw = (const volatile uint32_t *)hw;
+    uint32_t hfnum1 = hw->hfnum_reg.val;
+    esp_rom_delay_us(250);
+    uint32_t hfnum2 = hw->hfnum_reg.val;
+
+    ESP_LOGE(TAG, "DWC2 DUMP (%s): host_loops=%u client_loops=%u activates=%u guard=%u/%u",
+             reason ? reason : "?",
+             (unsigned)s_host_loops, (unsigned)s_client_loops,
+             (unsigned)s_chan_activates,
+             (unsigned)s_frame_guard_waits, (unsigned)s_frame_guard_timeouts);
+    ESP_LOGE(TAG, "  GAHBCFG=%08lx GUSBCFG=%08lx GRSTCTL=%08lx PCGCCTL=%08lx",
+             (unsigned long)hw->gahbcfg_reg.val, (unsigned long)hw->gusbcfg_reg.val,
+             (unsigned long)hw->grstctl_reg.val, (unsigned long)hw->pcgcctl_reg.val);
+    ESP_LOGE(TAG, "  GINTSTS=%08lx GINTMSK=%08lx HAINT=%08lx HAINTMSK=%08lx",
+             (unsigned long)hw->gintsts_reg.val, (unsigned long)hw->gintmsk_reg.val,
+             (unsigned long)hw->haint_reg.val, (unsigned long)hw->haintmsk_reg.val);
+    ESP_LOGE(TAG, "  GRXSTSR=%08lx GRXFSIZ=%08lx GNPTXFSIZ=%08lx GNPTXSTS=%08lx HPTXFSIZ=%08lx HPTXSTS=%08lx",
+             (unsigned long)raw[0x01c / 4], (unsigned long)hw->grxfsiz_reg.val,
+             (unsigned long)hw->gnptxfsiz_reg.val, (unsigned long)raw[0x02c / 4],
+             (unsigned long)raw[0x100 / 4], (unsigned long)hw->hptxsts_reg.val);
+    ESP_LOGE(TAG, "  HCFG=%08lx HFIR=%08lx HFNUM=%08lx->%08lx HPRT=%08lx HFLBADDR=%08lx",
+             (unsigned long)hw->hcfg_reg.val, (unsigned long)hw->hfir_reg.val,
+             (unsigned long)hfnum1, (unsigned long)hfnum2,
+             (unsigned long)hw->hprt_reg.val, (unsigned long)hw->hflbaddr_reg.val);
+
+    for (int i = 0; i < HOST_CHANNELS; i++) {
+        const volatile usb_dwc_host_chan_regs_t *ch = &hw->host_chans[i];
+        uint32_t hcchar = ch->hcchar_reg.val;
+        uint32_t hcint = ch->hcint_reg.val;
+        uint32_t hcintmsk = ch->hcintmsk_reg.val;
+        uint32_t hctsiz = ch->hctsiz_reg.val;
+        uint32_t hcdma = ch->hcdma_reg.val;
+        uint32_t hcdmab = ch->hcdmab_reg.val;
+        uint32_t base = hcdma & 0xFFFFFE00u;
+        uint32_t idx = (hcdma >> 3) & 0x3Fu;
+        uint32_t qtd_cur = 0, qtd0 = 0;
+        if (base >= 0x3FC80000u && base < 0x3FD00000u) {
+            const volatile usb_dwc_ll_dma_qtd_t *qtds = (const volatile usb_dwc_ll_dma_qtd_t *)(uintptr_t)base;
+            qtd0 = qtds[0].buffer_status_val;
+            qtd_cur = qtds[idx].buffer_status_val;
+        }
+        ESP_LOGE(TAG, "  CH%d: CHAR=%08lx INT=%08lx/%08lx TSIZ=%08lx DMA=%08lx(idx=%u q0=%08lx qc=%08lx) DMAB=%08lx",
+                 i, (unsigned long)hcchar, (unsigned long)hcint, (unsigned long)hcintmsk,
+                 (unsigned long)hctsiz, (unsigned long)hcdma, (unsigned)idx,
+                 (unsigned long)qtd0, (unsigned long)qtd_cur, (unsigned long)hcdmab);
+    }
 }

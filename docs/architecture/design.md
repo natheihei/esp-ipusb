@@ -31,7 +31,7 @@ Each of these was chosen to remove a wait. Keep them when changing the code.
 - **One URB in flight per endpoint.** Each endpoint has one preallocated transfer and a queue of waiting URBs. The controller moves at most 127 packets per transfer, so a longer URB runs as several chunks; keeping a single URB in flight stops chunks of different URBs interleaving on the bus.
 - **Replies are sent from the USB client task**, straight from the transfer callback. The per-device session task only reads commands. This saves a task switch per reply.
 - **Some control requests never reach the device.** `SET_CONFIGURATION` and `SET_INTERFACE` are answered locally, because the host stack has already configured the device and supports only one configuration and alternate setting 0. `ClearFeature(ENDPOINT_HALT)` is passed on, and then the host-side data toggle is reset to match the device's.
-- **Unlink** of an in-flight transfer halts and flushes its endpoint. Control transfers cannot be cancelled and are left to finish.
+- **Unlink** of an in-flight transfer halts and flushes its endpoint (including control transfers on EP0 via `usbh_cancel_ep0`).
 - **Every 5 s the board logs each attached device's transfer counts** (`usbip: 1-1.2 last 5 s:  ep81 560 ok  1 unlinked`). This is the board's own view of the rate, unaffected by what the PC's input layer filters out.
 
 ## Pass-through, not "latest wins" (decided 2026-12-05)
