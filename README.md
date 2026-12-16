@@ -4,6 +4,8 @@ Low-latency USB/IP firmware for an **ESP32-S3 + W5500 Ethernet** board. Plug a U
 
 Built for a **sim racing rig** (1,000 Hz force-feedback wheelbase, wireless steering wheel, and pedals), where sub-millisecond input cadence matters far more than bulk bandwidth. It speaks the standard USB/IP v1.1.1 protocol, works out of the box with [usbip-win2](https://github.com/vadimgrn/usbip-win2), and supports DirectInput8 force feedback (`ep01`) plus full vendor telemetry and configuration apps (such as Simagic SimPro Manager).
 
+![esp-ipusb hardware architecture diagram](docs/images/setup-diagram.jpg)
+
 ## Latency
 
 Measured on Windows (`tools/report_rate.py --all`, 10 s with both Simagic Alpha Mini and Heusinkveld Sim Pedals Sprint running simultaneously):
