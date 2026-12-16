@@ -16,10 +16,13 @@ static const char *TAG = "net";
 #include "freertos/semphr.h"
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
+#include "esp_attr.h"
 #include "esp_eth.h"
 #include "esp_eth_mac_w5500.h"
 #include "esp_eth_phy_w5500.h"
 #include "esp_mac.h"
+#include "hal/spi_ll.h"
+#include "soc/spi_struct.h"
 
 // Native SPI2 IOMUX pins (10-13) avoid GPIO matrix routing delay so we can
 // clock the W5500 cleanly, with RST and INT on adjacent safe GPIOs.
@@ -34,11 +37,14 @@ static const char *TAG = "net";
 
 // espressif/wiznet_common 1.1.0 sets W5500 INTLEVEL (common register 0x0013)
 // to 0xFFFF (~1.75 ms) so it won't miss an edge, which holds off back-to-back
-// RX interrupts for 1.75 ms under load. Override that single write to ~10 us:
-// plenty wide for ESP32 GPIO edge detection without stalling 1 ms USB/IP polls.
+// RX interrupts for 1.75 ms under load. Override that single write to ~1.7 us:
+// 68x wider than ESP32-S3's 80 MHz APB edge detector needs, without holding up
+// back-to-back dual-device 1 ms USB/IP polls.
 #define W5500_INTLEVEL_CMD  0x0013
 #define W5500_INTLEVEL_ADDR 0x04    // BSB=0 (common reg), RWB=1 (write), OM=0 (VDM)
-#define W5500_INTLEVEL_FAST 0x0180  // 384 * 4 / 150 MHz ~= 10.2 us
+#define W5500_INTLEVEL_FAST 0x0040  // 64 * 4 / 150 MHz ~= 1.7 us
+#define W5500_FIFO_BYTES    64      // GPSPI2 hardware buffer size (16 x 32-bit words)
+#define W5500_RX_TASK_PRIO  19      // above lwIP tcpip_thread (18) on core 0
 
 typedef struct {
     spi_device_handle_t hdl;
@@ -51,10 +57,21 @@ static void *w5500_spi_init(const void *cfg)
     w5500_spi_t *spi = calloc(1, sizeof(*spi));
     assert(spi);
     ESP_ERROR_CHECK(spi_bus_add_device(W5500_SPI_HOST, dev_cfg, &spi->hdl));
-    // W5500 is the only device on SPI2: acquire the bus once to skip per-op lock overhead.
+    // W5500 is the only device on SPI2: acquire the bus once so GPSPI2 stays
+    // permanently configured for this device and we can drive its FIFO directly.
     ESP_ERROR_CHECK(spi_device_acquire_bus(spi->hdl, portMAX_DELAY));
     spi->lock = xSemaphoreCreateMutex();
     assert(spi->lock);
+
+    spi_dev_t *hw = &GPSPI2;
+    spi_ll_dma_rx_enable(hw, false);
+    spi_ll_dma_tx_enable(hw, false);
+    spi_ll_set_dummy(hw, 0);
+    spi_ll_master_keep_cs(hw, 0);
+    spi_ll_set_half_duplex(hw, true);
+    spi_ll_set_command_bitlen(hw, 16);
+    spi_ll_set_addr_bitlen(hw, 8);
+    spi_ll_apply_config(hw);
     return spi;
 }
 
@@ -68,51 +85,84 @@ static esp_err_t w5500_spi_deinit(void *ctx)
     return ESP_OK;
 }
 
-static esp_err_t w5500_spi_read(void *ctx, uint32_t cmd, uint32_t addr,
-                                void *data, uint32_t len)
+// Drive GPSPI2's 64-byte hardware FIFO directly instead of going through
+// spi_device_polling_transmit() + GDMA setup (~1.2 us per register op vs ~22 us).
+// In W5500 VDM mode (OM=0), multi-chunk socket buffer accesses simply advance
+// the 16-bit offset phase modulo 64 KB.
+static esp_err_t IRAM_ATTR w5500_spi_read(void *ctx, uint32_t cmd, uint32_t addr,
+                                          void *data, uint32_t len)
 {
     w5500_spi_t *spi = ctx;
-    spi_transaction_t t = {
-        .flags = len <= 4 ? SPI_TRANS_USE_RXDATA : 0,
-        .cmd = cmd,
-        .addr = addr,
-        .length = 8 * len,
-        .rx_buffer = len <= 4 ? NULL : data,
-    };
+    spi_dev_t *hw = &GPSPI2;
+    uint8_t *dst = data;
+
     xSemaphoreTake(spi->lock, portMAX_DELAY);
-    esp_err_t err = spi_device_polling_transmit(spi->hdl, &t);
-    xSemaphoreGive(spi->lock);
-    if (err == ESP_OK && len <= 4) {
-        memcpy(data, t.rx_data, len);
+    spi_ll_enable_mosi(hw, false);
+    spi_ll_enable_miso(hw, true);
+    while (len > 0) {
+        uint32_t n = len > W5500_FIFO_BYTES ? W5500_FIFO_BYTES : len;
+        spi_ll_clear_int_stat(hw);
+        spi_ll_set_command(hw, (uint16_t)cmd, 16, false);
+        spi_ll_set_address(hw, addr, 8, false);
+        spi_ll_set_miso_bitlen(hw, n * 8);
+        spi_ll_apply_config(hw);
+        spi_ll_user_start(hw);
+        while (!spi_ll_usr_is_done(hw)) {
+        }
+        spi_ll_read_buffer(hw, dst, n * 8);
+        cmd = (cmd + n) & 0xffff;
+        dst += n;
+        len -= n;
     }
-    return err;
+    xSemaphoreGive(spi->lock);
+    return ESP_OK;
 }
 
-static esp_err_t w5500_spi_write(void *ctx, uint32_t cmd, uint32_t addr,
-                                 const void *data, uint32_t len)
+static esp_err_t IRAM_ATTR w5500_spi_write(void *ctx, uint32_t cmd, uint32_t addr,
+                                           const void *data, uint32_t len)
 {
     w5500_spi_t *spi = ctx;
+    spi_dev_t *hw = &GPSPI2;
     uint8_t fast[2];
     if (cmd == W5500_INTLEVEL_CMD && addr == W5500_INTLEVEL_ADDR && len == 2) {
         fast[0] = W5500_INTLEVEL_FAST >> 8;
         fast[1] = W5500_INTLEVEL_FAST & 0xff;
         data = fast;
-        ESP_LOGI(TAG, "W5500 INTLEVEL overridden to 0x%04x (~10 us)", W5500_INTLEVEL_FAST);
+        ESP_LOGI(TAG, "W5500 INTLEVEL overridden to 0x%04x (~1.7 us)", W5500_INTLEVEL_FAST);
     }
-    spi_transaction_t t = {
-        .flags = len <= 4 ? SPI_TRANS_USE_TXDATA : 0,
-        .cmd = cmd,
-        .addr = addr,
-        .length = 8 * len,
-        .tx_buffer = len <= 4 ? NULL : data,
-    };
-    if (len <= 4) {
-        memcpy(t.tx_data, data, len);
-    }
+    const uint8_t *src = data;
+
     xSemaphoreTake(spi->lock, portMAX_DELAY);
-    esp_err_t err = spi_device_polling_transmit(spi->hdl, &t);
+    spi_ll_enable_miso(hw, false);
+    spi_ll_enable_mosi(hw, true);
+    while (len > 0) {
+        uint32_t n = len > W5500_FIFO_BYTES ? W5500_FIFO_BYTES : len;
+        spi_ll_clear_int_stat(hw);
+        spi_ll_set_command(hw, (uint16_t)cmd, 16, false);
+        spi_ll_set_address(hw, addr, 8, false);
+        spi_ll_set_mosi_bitlen(hw, n * 8);
+        uint32_t words = n / 4;
+        for (uint32_t i = 0; i < words; i++) {
+            uint32_t w;
+            memcpy(&w, src + i * 4, 4);
+            hw->data_buf[i] = w;
+        }
+        uint32_t rem = n & 3;
+        if (rem) {
+            uint32_t w = 0;
+            memcpy(&w, src + words * 4, rem);
+            hw->data_buf[words] = w;
+        }
+        spi_ll_apply_config(hw);
+        spi_ll_user_start(hw);
+        while (!spi_ll_usr_is_done(hw)) {
+        }
+        cmd = (cmd + n) & 0xffff;
+        src += n;
+        len -= n;
+    }
     xSemaphoreGive(spi->lock);
-    return err;
+    return ESP_OK;
 }
 
 static void on_eth_event(void *arg, esp_event_base_t base, int32_t id, void *data)
@@ -148,9 +198,10 @@ bool net_start(void)
     assert(netif);
     esp_netif_set_hostname(netif, "esp-ipusb");
 
-    // W5500 uses an active-low INT GPIO; install the ISR service on core 0
-    // (where app_main runs) so interrupts stay off core 1.
-    esp_err_t err = gpio_install_isr_service(0);
+    // W5500 uses an active-low INT GPIO; install an IRAM-safe ISR service on
+    // core 0 (where app_main runs) so interrupts stay off core 1 and never stall
+    // on flash cache activity.
+    esp_err_t err = gpio_install_isr_service(ESP_INTR_FLAG_IRAM);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         ESP_ERROR_CHECK(err);
     }
@@ -162,7 +213,7 @@ bool net_start(void)
         .quadwp_io_num = -1,
         .quadhd_io_num = -1,
     };
-    ESP_ERROR_CHECK(spi_bus_initialize(W5500_SPI_HOST, &bus_cfg, SPI_DMA_CH_AUTO));
+    ESP_ERROR_CHECK(spi_bus_initialize(W5500_SPI_HOST, &bus_cfg, SPI_DMA_DISABLED));
 
     spi_device_interface_config_t spi_dev_cfg = {
         .command_bits = 16,     // W5500 16-bit offset phase
@@ -170,7 +221,8 @@ bool net_start(void)
         .mode = 0,
         .clock_speed_hz = W5500_SPI_CLOCK_HZ,
         .spics_io_num = W5500_GPIO_CS,
-        .queue_size = 20,
+        .queue_size = 1,
+        .flags = SPI_DEVICE_HALFDUPLEX,
     };
 
     eth_w5500_config_t w5500_cfg = ETH_W5500_DEFAULT_CONFIG(W5500_SPI_HOST, &spi_dev_cfg);
@@ -184,7 +236,9 @@ bool net_start(void)
     };
 
     eth_mac_config_t mac_cfg = ETH_MAC_DEFAULT_CONFIG();
-    // Pin the W5500 RX task to core 0 so core 1 remains dedicated to USB and USB/IP.
+    // Pin the W5500 RX task to core 0 above tcpip_thread so incoming packets
+    // are drained immediately while core 1 remains dedicated to USB and USB/IP.
+    mac_cfg.rx_task_prio = W5500_RX_TASK_PRIO;
     mac_cfg.flags |= ETH_MAC_FLAG_PIN_TO_CORE;
 
     eth_phy_config_t phy_cfg = ETH_PHY_DEFAULT_CONFIG();

@@ -1,13 +1,21 @@
 # Board: ESP32-S3-N16R8 (16 MB flash, 8 MB octal PSRAM).
 CONFIG_IDF_TARGET="esp32s3"
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# Maximize instruction/data caches to avoid XIP cache misses on hot paths.
+CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
+CONFIG_ESP32S3_DATA_CACHE_64KB=y
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
 
 # PSRAM holds large transfers on their way to or from the network. malloc()
 # puts allocations above 16 KB there by default.
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
 
 # 1 ms scheduler tick instead of 10 ms.
 CONFIG_FREERTOS_HZ=1000
@@ -21,5 +29,14 @@ CONFIG_USB_HOST_ENABLE_ENUM_FILTER_CALLBACK=y
 # (or change it in idf.py menuconfig) to build for Wi-Fi instead.
 CONFIG_IPUSB_NET_ETH=y
 
-# Keep lwIP on core 0 so core 1 stays dedicated to USB and USB/IP.
+# Keep lwIP on core 0 so core 1 stays dedicated to USB and USB/IP, and use
+# lwIP core locking + IRAM placement to eliminate per-packet task switches.
 CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y
+CONFIG_LWIP_TCPIP_CORE_LOCKING=y
+CONFIG_LWIP_TCPIP_CORE_LOCKING_INPUT=y
+CONFIG_LWIP_IRAM_OPTIMIZATION=y
+CONFIG_LWIP_EXTRA_IRAM_OPTIMIZATION=y
+CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=32
+CONFIG_SPI_MASTER_IN_IRAM=y
+CONFIG_GPIO_CTRL_FUNC_IN_IRAM=y

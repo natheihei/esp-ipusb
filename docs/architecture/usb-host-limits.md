@@ -28,7 +28,7 @@ The stack never fills in a device's parent handle (`hub.c`, "TODO: IDF-10023"), 
 
 On Windows, HID clients (such as SimPro Manager calling `HidD_GetFeature`) request a feature report using the device's maximum feature report length (241 bytes on the Simagic Alpha Mini) even when a specific report is 64 bytes (one full-speed packet, no ZLP). The device NAKs forever, Windows times out after 5 s and sends `CMD_UNLINK`, and the client retries with the exact 64-byte length. Without EP0 cancellation the hung transfer blocks EP0 permanently and leaks the exported device on detach.
 
-`main/usbh.c` wraps `hcd_pipe_alloc` and `hcd_pipe_free` (via `-Wl,--wrap`) to record each device's default pipe (`pipe_config->ep_desc == NULL`, `pipe_config->context == dev_hdl`) and exposes `usbh_cancel_ep0()`, which runs `HCD_PIPE_CMD_HALT`, `FLUSH`, and `CLEAR` on that pipe.
+`main/usbh.c` wraps `hcd_pipe_alloc` and `hcd_pipe_free` (via `-Wl,--wrap`) to record each device's default pipe (`pipe_config->ep_desc == NULL`, `pipe_config->context == dev_hdl`) and exposes `usbh_cancel_ep0()`, which runs `HCD_PIPE_CMD_HALT`, `FLUSH`, and `CLEAR` on that pipe. In addition, `main/usbip.c` parses HID Report Descriptors read on `EP0` and clamps over-length `HID GET_REPORT` `wLength` values to each report's declared length so exact-`bMaxPacketSize0` reports complete immediately without incurring the 5 s timeout.
 
 ## Channel activation or disable across a frame boundary can stall DWC2
 

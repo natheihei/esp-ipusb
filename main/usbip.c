@@ -11,6 +11,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "lwip/sockets.h"
 #include "usb/usb_host.h"
@@ -49,12 +50,32 @@
 #define CHUNK_MAX_PACKETS   127
 #define INTR_CHUNK_PACKETS  16
 
+// Interrupt IN endpoints use two single-packet transfers matching HCD's
+// hardware double-buffering (NUM_BUFFERS = 2), plus a 2-packet lossless
+// staging ring so 1 ms devices never miss a USB frame across network RTT.
+#define INTR_XFER_SLOTS     2
+
+// Pre-allocated internal-SRAM pool for small URBs (HID IN/OUT, control, unlink)
+// to avoid per-transfer heap lock contention at 1 kHz+.
+#define URB_POOL_DATA       128
+#define URB_POOL_COUNT      16
+
+// Buffered socket reader size for coalesced commands and small OUT payloads.
+#define SOCK_RX_BUF         512
+
+// Maximum number of distinct (interface, type, report ID) entries tracked per
+// imported HID device so over-length GET_REPORT requests can be clamped to the
+// report's actual wire length (working around devices such as STM32 CustomHID
+// firmwares that omit a trailing ZLP when a report is an exact multiple of MPS).
+#define HID_MAX_REPORTS     32
+
 // How often each attached device's transfer counts are logged.
 #define STATS_PERIOD_S      5
 
 #define SESSION_CORE        1
-#define SESSION_TASK_PRIO   5
-#define LISTEN_TASK_PRIO    4
+#define TX_TASK_PRIO        19
+#define SESSION_TASK_PRIO   18
+#define LISTEN_TASK_PRIO    5
 
 typedef struct __attribute__((packed)) {
     uint16_t version;
@@ -130,23 +151,54 @@ typedef struct urb {
     uint32_t done;          // bytes moved so far
     int status;
     bool in;
-    bool unlinked;          // client cancelled it; answer with RET_UNLINK
+    bool unlinked;          // answer with RET_UNLINK (using `status`)
     uint8_t clear_halt_ep;  // set on ClearFeature(ENDPOINT_HALT): endpoint to resync afterwards
     uint8_t setup[8];
     uint8_t buf[];          // reply header, then data
 } urb_t;
 
+#define URB_SLOT_SIZE   ((sizeof(urb_t) + HDR + URB_POOL_DATA + 3) & ~(size_t)3)
+
+typedef struct {
+    int status;
+    uint16_t len;
+    uint8_t *data;
+} staged_pkt_t;
+
+typedef struct {
+    int sock;
+    size_t pos, len;
+    uint8_t buf[SOCK_RX_BUF];
+} sock_rx_t;
+
+typedef struct {
+    uint8_t intf;
+    uint8_t type;           // 1 = Input, 2 = Output, 3 = Feature
+    uint8_t id;
+    uint16_t bytes;
+} hid_report_len_t;
+
 struct session;
 
-// One endpoint of the imported device. Only one URB is in flight per endpoint,
-// so chunks of different URBs can never interleave; the rest wait in a queue.
+// One endpoint of the imported device.
+// Non-interrupt-IN endpoints keep one URB in flight so multi-chunk URBs never
+// interleave. Interrupt IN endpoints double-buffer two 1-packet transfers into
+// a 2-packet lossless staging ring so every 1 ms USB SOF is serviced on time.
 typedef struct {
     struct session *sess;
     uint8_t addr;           // 0 = control endpoint
     uint8_t type;
     uint16_t mps;
     uint32_t chunk;         // most bytes moved by one transfer
-    usb_transfer_t *xfer;   // reused for every chunk
+    usb_transfer_t *xfer[INTR_XFER_SLOTS];
+    bool xfer_busy[INTR_XFER_SLOTS];
+    uint8_t num_xfers;
+    uint8_t next_submit_slot;
+    bool prefetch_armed;
+    bool canceling;
+    uint8_t staged_head;
+    uint8_t staged_count;
+    staged_pkt_t staged[INTR_XFER_SLOTS];
     urb_t *active;
     urb_t *head, *tail;
     uint32_t n_ok, n_failed;            // URBs answered, for the periodic log
@@ -157,9 +209,18 @@ typedef struct session {
     int sock;
     usbh_device_t dev;
     SemaphoreHandle_t lock;     // endpoints and in_flight
-    SemaphoreHandle_t tx_lock;  // socket writes
+    TaskHandle_t tx_task;
+    SemaphoreHandle_t tx_done;
+    portMUX_TYPE tx_q_lock;
+    urb_t *tx_head, *tx_tail;
+    volatile bool tx_stop;
+    portMUX_TYPE pool_lock;
+    uint32_t pool_free_mask;
+    uint8_t pool_mem[URB_POOL_COUNT][URB_SLOT_SIZE] __attribute__((aligned(4)));
     endpoint_t ep[1 + USBH_MAX_ENDPOINTS];
     int num_eps;
+    hid_report_len_t hid_reports[HID_MAX_REPORTS];
+    int num_hid_reports;
     int in_flight;              // transfers handed to the USB stack
     uint32_t n_unlinked, logged_unlinked;
     volatile bool dead;
@@ -169,6 +230,21 @@ static session_t *s_sessions[USBH_MAX_DEVICES];
 static SemaphoreHandle_t s_sessions_lock;
 
 static const char *TAG = "usbip";
+
+static inline bool ep_is_intr_in(const endpoint_t *ep)
+{
+    return ep->addr != 0 && ep->type == USB_TRANSFER_TYPE_INTR && (ep->addr & 0x80) != 0;
+}
+
+static inline bool ep_any_xfer_busy(const endpoint_t *ep)
+{
+    for (int i = 0; i < ep->num_xfers; i++) {
+        if (ep->xfer_busy[i]) {
+            return true;
+        }
+    }
+    return false;
+}
 
 static bool recv_all(int sock, void *buf, size_t len)
 {
@@ -180,6 +256,32 @@ static bool recv_all(int sock, void *buf, size_t len)
         }
         p += n;
         len -= n;
+    }
+    return true;
+}
+
+static bool rx_read(sock_rx_t *rx, void *dst, size_t need)
+{
+    uint8_t *p = dst;
+    while (need > 0) {
+        if (rx->pos < rx->len) {
+            size_t avail = rx->len - rx->pos;
+            size_t copy = MIN(avail, need);
+            memcpy(p, rx->buf + rx->pos, copy);
+            rx->pos += copy;
+            p += copy;
+            need -= copy;
+            continue;
+        }
+        if (need >= sizeof(rx->buf)) {
+            return recv_all(rx->sock, p, need);
+        }
+        int n = recv(rx->sock, rx->buf, sizeof(rx->buf), 0);
+        if (n <= 0) {
+            return false;
+        }
+        rx->pos = 0;
+        rx->len = (size_t)n;
     }
     return true;
 }
@@ -201,6 +303,178 @@ static bool send_all(int sock, const void *buf, size_t len)
 static uint32_t round_up(uint32_t n, uint32_t mps)
 {
     return (n + mps - 1) / mps * mps;
+}
+
+// Parses a USB HID Report Descriptor to record the exact wire byte length of
+// each (interface, report_type, report_id). Call with s->lock held.
+static void hid_parse_report_desc(session_t *s, uint8_t intf, const uint8_t *desc, uint32_t len)
+{
+    int dst = 0;
+    for (int i = 0; i < s->num_hid_reports; i++) {
+        if (s->hid_reports[i].intf != intf) {
+            s->hid_reports[dst++] = s->hid_reports[i];
+        }
+    }
+    s->num_hid_reports = dst;
+
+    struct {
+        uint8_t type;
+        uint8_t id;
+        uint32_t bits;
+    } acc[HID_MAX_REPORTS];
+    int n_acc = 0;
+
+    struct {
+        uint32_t size;
+        uint32_t count;
+        uint8_t id;
+    } stack[8];
+    int sp = 0;
+
+    uint32_t report_size = 0;
+    uint32_t report_count = 0;
+    uint8_t report_id = 0;
+    bool uses_id = false;
+
+    uint32_t i = 0;
+    while (i < len) {
+        uint8_t b = desc[i];
+        if (b == 0xfe) {
+            if (i + 2 > len) {
+                break;
+            }
+            uint32_t dlen = desc[i + 1];
+            if (i + 3 + dlen > len) {
+                break;
+            }
+            i += 3 + dlen;
+            continue;
+        }
+        uint32_t sz_code = b & 0x03;
+        uint32_t dlen = (sz_code == 3) ? 4 : sz_code;
+        if (i + 1 + dlen > len) {
+            break;
+        }
+        uint32_t val = 0;
+        for (uint32_t k = 0; k < dlen; k++) {
+            val |= (uint32_t)desc[i + 1 + k] << (8 * k);
+        }
+        i += 1 + dlen;
+
+        switch (b & 0xfc) {
+        case 0x74:
+            report_size = val;
+            break;
+        case 0x94:
+            report_count = val;
+            break;
+        case 0x84:
+            report_id = (uint8_t)val;
+            uses_id = true;
+            break;
+        case 0xa4:
+            if (sp < 8) {
+                stack[sp].size = report_size;
+                stack[sp].count = report_count;
+                stack[sp].id = report_id;
+                sp++;
+            }
+            break;
+        case 0xb4:
+            if (sp > 0) {
+                sp--;
+                report_size = stack[sp].size;
+                report_count = stack[sp].count;
+                report_id = stack[sp].id;
+            }
+            break;
+        case 0x80:
+        case 0x90:
+        case 0xb0: {
+            uint8_t rtype = ((b & 0xfc) == 0x80) ? 1 : (((b & 0xfc) == 0x90) ? 2 : 3);
+            int idx = -1;
+            for (int k = 0; k < n_acc; k++) {
+                if (acc[k].type == rtype && acc[k].id == report_id) {
+                    idx = k;
+                    break;
+                }
+            }
+            if (idx < 0 && n_acc < HID_MAX_REPORTS) {
+                idx = n_acc++;
+                acc[idx].type = rtype;
+                acc[idx].id = report_id;
+                acc[idx].bits = 0;
+            }
+            if (idx >= 0 && report_size <= 4096 && report_count <= 4096) {
+                acc[idx].bits += report_size * report_count;
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    for (int k = 0; k < n_acc && s->num_hid_reports < HID_MAX_REPORTS; k++) {
+        uint32_t bytes = (acc[k].bits + 7) / 8 + (uses_id ? 1 : 0);
+        if (bytes > 0 && bytes <= CTRL_MAX_DATA) {
+            s->hid_reports[s->num_hid_reports++] = (hid_report_len_t){
+                .intf = intf,
+                .type = acc[k].type,
+                .id = acc[k].id,
+                .bytes = (uint16_t)bytes,
+            };
+        }
+    }
+}
+
+static uint16_t hid_lookup_report_len(const session_t *s, uint8_t intf, uint8_t type, uint8_t id)
+{
+    for (int i = 0; i < s->num_hid_reports; i++) {
+        if (s->hid_reports[i].intf == intf &&
+            s->hid_reports[i].type == type &&
+            s->hid_reports[i].id == id) {
+            return s->hid_reports[i].bytes;
+        }
+    }
+    return 0;
+}
+
+static urb_t *urb_alloc(session_t *s, uint32_t length)
+{
+    urb_t *urb = NULL;
+    if (length <= URB_POOL_DATA) {
+        portENTER_CRITICAL(&s->pool_lock);
+        uint32_t mask = s->pool_free_mask;
+        if (mask) {
+            int idx = __builtin_ctz(mask);
+            s->pool_free_mask = mask & ~(1u << idx);
+            urb = (urb_t *)s->pool_mem[idx];
+        }
+        portEXIT_CRITICAL(&s->pool_lock);
+    }
+    if (urb == NULL) {
+        urb = malloc(sizeof(urb_t) + HDR + length);
+        if (urb == NULL) {
+            return NULL;
+        }
+    }
+    memset(urb, 0, sizeof(*urb));
+    return urb;
+}
+
+static void urb_free(session_t *s, urb_t *urb)
+{
+    uintptr_t addr = (uintptr_t)urb;
+    uintptr_t base = (uintptr_t)s->pool_mem;
+    if (addr >= base && addr < base + sizeof(s->pool_mem)) {
+        uint32_t idx = (uint32_t)((addr - base) / URB_SLOT_SIZE);
+        portENTER_CRITICAL(&s->pool_lock);
+        s->pool_free_mask |= (1u << idx);
+        portEXIT_CRITICAL(&s->pool_lock);
+    } else {
+        free(urb);
+    }
 }
 
 // ---------------------------------------------------------------- device list
@@ -265,17 +539,7 @@ static void session_kill(session_t *s)
     shutdown(s->sock, SHUT_RDWR);   // wakes the session task out of recv()
 }
 
-static void session_send(session_t *s, const void *buf, size_t len)
-{
-    xSemaphoreTake(s->tx_lock, portMAX_DELAY);
-    if (!s->dead && !send_all(s->sock, buf, len)) {
-        session_kill(s);
-    }
-    xSemaphoreGive(s->tx_lock);
-}
-
-// Answers a URB and frees it. Never call with s->lock held: send() can block.
-static void urb_reply(session_t *s, urb_t *urb)
+static bool urb_send_wire(session_t *s, urb_t *urb)
 {
     wire_hdr_t *h = (wire_hdr_t *)urb->buf;
     size_t len = HDR;
@@ -283,7 +547,7 @@ static void urb_reply(session_t *s, urb_t *urb)
     if (urb->unlinked) {
         h->command = htonl(RET_UNLINK);
         h->seqnum = htonl(urb->unlink_seqnum);
-        h->ret_unlink.status = htonl(-LINUX_ECONNRESET);
+        h->ret_unlink.status = htonl(urb->status);
     } else {
         h->command = htonl(RET_SUBMIT);
         h->seqnum = htonl(urb->seqnum);
@@ -293,27 +557,146 @@ static void urb_reply(session_t *s, urb_t *urb)
             len += urb->done;
         }
     }
-    session_send(s, urb->buf, len);
-    free(urb);
+    return send_all(s->sock, urb->buf, len);
 }
 
-static void reply_list(session_t *s, urb_t *list)
+// Queues one or more completed URBs for the per-session TX task so the USB
+// client task never blocks inside send() across 1 ms USB SOF boundaries.
+static void session_enqueue_reply(session_t *s, urb_t *list)
 {
-    while (list) {
-        urb_t *next = list->next;
-        urb_reply(s, list);
-        list = next;
+    if (list == NULL) {
+        return;
     }
+    urb_t *last = list;
+    while (last->next) {
+        last = last->next;
+    }
+    bool drop = false;
+    portENTER_CRITICAL(&s->tx_q_lock);
+    if (s->dead || s->tx_stop) {
+        drop = true;
+    } else {
+        if (s->tx_tail) {
+            s->tx_tail->next = list;
+        } else {
+            s->tx_head = list;
+        }
+        s->tx_tail = last;
+    }
+    portEXIT_CRITICAL(&s->tx_q_lock);
+
+    if (drop) {
+        while (list) {
+            urb_t *next = list->next;
+            urb_free(s, list);
+            list = next;
+        }
+        return;
+    }
+    xTaskNotifyGive(s->tx_task);
+}
+
+static void session_tx_task(void *arg)
+{
+    session_t *s = arg;
+    while (1) {
+        portENTER_CRITICAL(&s->tx_q_lock);
+        urb_t *list = s->tx_head;
+        s->tx_head = s->tx_tail = NULL;
+        bool stop = s->tx_stop;
+        portEXIT_CRITICAL(&s->tx_q_lock);
+
+        while (list) {
+            urb_t *urb = list;
+            list = urb->next;
+            urb->next = NULL;
+            if (!s->dead && !urb_send_wire(s, urb)) {
+                session_kill(s);
+            }
+            urb_free(s, urb);
+        }
+        if (stop) {
+            break;
+        }
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    }
+    xSemaphoreGive(s->tx_done);
+    vTaskDelete(NULL);
 }
 
 // ----------------------------------------------------------------- transfers
 
-// Submits the next chunk of the endpoint's active URB. Call with s->lock held.
+// Keeps up to INTR_XFER_SLOTS single-packet Interrupt IN transfers armed in
+// HCD's double-buffered DMA slots whenever the endpoint is actively polled.
+// Call with s->lock held.
+static void ep_pump_intr_in(endpoint_t *ep)
+{
+    session_t *s = ep->sess;
+    if (s->dead || ep->canceling) {
+        return;
+    }
+    int desired = ep->prefetch_armed ? INTR_XFER_SLOTS : (ep->head ? 1 : 0);
+    int in_flight_ep = 0;
+    for (int i = 0; i < ep->num_xfers; i++) {
+        if (ep->xfer_busy[i]) {
+            in_flight_ep++;
+        }
+    }
+    int base = ep->next_submit_slot;
+    for (int k = 0; k < ep->num_xfers; k++) {
+        if (in_flight_ep + ep->staged_count >= desired) {
+            break;
+        }
+        int slot = (base + k) % ep->num_xfers;
+        if (ep->xfer_busy[slot]) {
+            continue;
+        }
+        usb_transfer_t *xt = ep->xfer[slot];
+        xt->flags = 0;
+        xt->num_bytes = ep->mps;
+        if (usb_host_transfer_submit(xt) != ESP_OK) {
+            ep->prefetch_armed = false;
+            break;
+        }
+        ep->xfer_busy[slot] = true;
+        ep->next_submit_slot = (slot + 1) % ep->num_xfers;
+        s->in_flight++;
+        in_flight_ep++;
+    }
+}
+
+// Applies one completed Interrupt IN packet (or error) to `urb`.
+// Returns true when `urb` is complete and ready to reply.
+static bool ep_apply_intr_pkt(const endpoint_t *ep, urb_t *urb, int pkt_status,
+                              const uint8_t *pkt_data, uint32_t pkt_len)
+{
+    if (pkt_status != 0) {
+        urb->status = pkt_status;
+        return true;
+    }
+    uint32_t room = urb->length - urb->done;
+    uint32_t got = pkt_len;
+    if (got > room) {
+        urb->status = -LINUX_EOVERFLOW;
+        got = room;
+    }
+    if (got > 0) {
+        memcpy(urb->buf + HDR + urb->done, pkt_data, got);
+    }
+    urb->done += got;
+    if (urb->status == 0 && pkt_len == ep->mps && urb->done < urb->length) {
+        return false;
+    }
+    return true;
+}
+
+// Submits the next chunk of a non-interrupt-IN endpoint's active URB.
+// Call with s->lock held.
 static esp_err_t ep_submit(endpoint_t *ep)
 {
     session_t *s = ep->sess;
     urb_t *urb = ep->active;
-    usb_transfer_t *t = ep->xfer;
+    usb_transfer_t *t = ep->xfer[0];
     const uint8_t *data = urb->buf + HDR;
     esp_err_t err;
 
@@ -321,6 +704,18 @@ static esp_err_t ep_submit(endpoint_t *ep)
     if (ep->addr == 0) {
         uint16_t wlen = urb->setup[6] | (urb->setup[7] << 8);
         memcpy(t->data_buffer, urb->setup, 8);
+        // Windows hidclass often passes the device-wide maximum report buffer
+        // length (e.g. 241 B) in HID GET_REPORT even for 64 B report IDs.
+        // Clamp wLength to the report's declared HID descriptor length so
+        // firmwares that omit a ZLP on exact-MPS reports do not stall EP0.
+        if (urb->setup[0] == 0xa1 && urb->setup[1] == 0x01 && urb->setup[5] == 0) {
+            uint16_t rlen = hid_lookup_report_len(s, urb->setup[4], urb->setup[3], urb->setup[2]);
+            if (rlen > 0 && rlen < wlen) {
+                wlen = rlen;
+                t->data_buffer[6] = wlen & 0xff;
+                t->data_buffer[7] = wlen >> 8;
+            }
+        }
         if (urb->setup[0] & 0x80) {
             t->num_bytes = 8 + round_up(wlen, ep->mps);
         } else {
@@ -343,13 +738,15 @@ static esp_err_t ep_submit(endpoint_t *ep)
         err = usb_host_transfer_submit(t);
     }
     if (err == ESP_OK) {
+        ep->xfer_busy[0] = true;
         s->in_flight++;
     }
     return err;
 }
 
-// Starts queued URBs until one is in flight. URBs that cannot start are added
-// to `failed` for the caller to answer. Call with s->lock held.
+// Starts queued URBs on a non-interrupt-IN endpoint until one is in flight.
+// URBs that cannot start are added to `failed` for the caller to answer.
+// Call with s->lock held.
 static void ep_start_next(endpoint_t *ep, urb_t ***failed)
 {
     session_t *s = ep->sess;
@@ -377,7 +774,14 @@ static void ep_start_next(endpoint_t *ep, urb_t ***failed)
 static void resync_endpoint(session_t *s, uint8_t addr)
 {
     for (int i = 1; i < s->num_eps; i++) {
-        if (s->ep[i].addr == addr) {
+        endpoint_t *ep = &s->ep[i];
+        if (ep->addr == addr) {
+            ep->prefetch_armed = false;
+            ep->staged_head = 0;
+            ep->staged_count = 0;
+            if (ep_any_xfer_busy(ep)) {
+                ep->canceling = true;
+            }
             usb_host_endpoint_halt(s->dev.hdl, addr);   // fails if already halted: fine
             usb_host_endpoint_flush(s->dev.hdl, addr);
             usb_host_endpoint_reset_data_toggle(s->dev.hdl, addr);
@@ -396,6 +800,84 @@ static void xfer_cb(usb_transfer_t *t)
     urb_t **tail = &finished;
 
     xSemaphoreTake(s->lock, portMAX_DELAY);
+
+    if (ep_is_intr_in(ep)) {
+        int slot = (ep->num_xfers > 1 && t == ep->xfer[1]) ? 1 : 0;
+        ep->xfer_busy[slot] = false;
+        s->in_flight--;
+
+        if (ep->canceling || t->status == USB_TRANSFER_STATUS_CANCELED) {
+            if (!ep_any_xfer_busy(ep)) {
+                ep->canceling = false;
+                if (!s->dead) {
+                    usb_host_endpoint_clear(s->dev.hdl, ep->addr);
+                }
+                ep_pump_intr_in(ep);
+            }
+            xSemaphoreGive(s->lock);
+            return;
+        }
+
+        int status = 0;
+        uint32_t got = 0;
+        switch (t->status) {
+        case USB_TRANSFER_STATUS_COMPLETED:
+            got = MIN(t->actual_num_bytes, ep->mps);
+            break;
+        case USB_TRANSFER_STATUS_STALL:
+            status = -LINUX_EPIPE;
+            break;
+        case USB_TRANSFER_STATUS_NO_DEVICE:
+            status = -LINUX_ENODEV;
+            break;
+        case USB_TRANSFER_STATUS_TIMED_OUT:
+            status = -LINUX_ETIMEDOUT;
+            break;
+        case USB_TRANSFER_STATUS_OVERFLOW:
+            status = -LINUX_EOVERFLOW;
+            break;
+        default:
+            status = -LINUX_EPROTO;
+            break;
+        }
+        if (status != 0) {
+            ep->prefetch_armed = false;
+        }
+
+        if (ep->head != NULL) {
+            urb_t *front = ep->head;
+            if (ep_apply_intr_pkt(ep, front, status, t->data_buffer, got)) {
+                ep->head = front->next;
+                if (ep->head == NULL) {
+                    ep->tail = NULL;
+                }
+                front->next = NULL;
+                if (front->status == 0) {
+                    ep->n_ok++;
+                } else {
+                    ep->n_failed++;
+                }
+                *tail = front;
+                tail = &front->next;
+            }
+        } else if (!s->dead && !ep->canceling && ep->staged_count < INTR_XFER_SLOTS) {
+            uint8_t idx = (ep->staged_head + ep->staged_count) % INTR_XFER_SLOTS;
+            staged_pkt_t *sp = &ep->staged[idx];
+            sp->status = status;
+            sp->len = (uint16_t)got;
+            if (got > 0) {
+                memcpy(sp->data, t->data_buffer, got);
+            }
+            ep->staged_count++;
+        }
+
+        ep_pump_intr_in(ep);
+        xSemaphoreGive(s->lock);
+        session_enqueue_reply(s, finished);
+        return;
+    }
+
+    ep->xfer_busy[0] = false;
     s->in_flight--;
     urb_t *urb = ep->active;
     uint8_t *data = urb->buf + HDR;
@@ -409,6 +891,10 @@ static void xfer_cb(usb_transfer_t *t)
             got = MIN(got, urb->length);
             if (urb->in) {
                 memcpy(data, t->data_buffer + 8, got);
+                if (urb->setup[0] == 0x81 && urb->setup[1] == USB_B_REQUEST_GET_DESCRIPTOR &&
+                    urb->setup[3] == 0x22 && urb->setup[5] == 0 && got > 0) {
+                    hid_parse_report_desc(s, urb->setup[4], data, got);
+                }
             }
             urb->done = got;
             if (urb->clear_halt_ep) {
@@ -453,7 +939,10 @@ static void xfer_cb(usb_transfer_t *t)
     // A cancel leaves the endpoint halted (see handle_unlink and session_close);
     // make it usable again.
     if (ep->addr != 0 && (urb->unlinked || t->status == USB_TRANSFER_STATUS_CANCELED)) {
-        usb_host_endpoint_clear(s->dev.hdl, ep->addr);
+        ep->canceling = false;
+        if (!s->dead) {
+            usb_host_endpoint_clear(s->dev.hdl, ep->addr);
+        }
     }
 
     if (more && !urb->unlinked && !s->dead) {
@@ -464,9 +953,11 @@ static void xfer_cb(usb_transfer_t *t)
         status = -LINUX_EPIPE;
     }
 
-    if (status == 0) {
+    if (urb->unlinked) {
+        status = -LINUX_ECONNRESET;
+    } else if (status == 0) {
         ep->n_ok++;
-    } else if (!urb->unlinked) {
+    } else {
         ep->n_failed++;
     }
     urb->status = status;
@@ -477,7 +968,7 @@ static void xfer_cb(usb_transfer_t *t)
     ep_start_next(ep, &tail);
     xSemaphoreGive(s->lock);
 
-    reply_list(s, finished);
+    session_enqueue_reply(s, finished);
 }
 
 // --------------------------------------------------------- client commands
@@ -524,12 +1015,12 @@ static bool intercept_control(session_t *s, urb_t *urb)
         }
         return false;
     }
-    urb_reply(s, urb);
+    session_enqueue_reply(s, urb);
     return true;
 }
 
 // Returns false if the connection must be dropped.
-static bool handle_submit(session_t *s, const wire_hdr_t *h)
+static bool handle_submit(session_t *s, sock_rx_t *rx, const wire_hdr_t *h)
 {
     uint32_t length = ntohl(h->submit.transfer_buffer_length);
     bool in = ntohl(h->direction) == DIR_IN;
@@ -540,29 +1031,69 @@ static bool handle_submit(session_t *s, const wire_hdr_t *h)
         return false;
     }
 
-    urb_t *urb = malloc(sizeof(urb_t) + HDR + length);
+    urb_t *urb = urb_alloc(s, length);
     if (urb == NULL) {
         ESP_LOGE(TAG, "out of memory for a %u byte URB", (unsigned)length);
         return false;
     }
-    memset(urb, 0, sizeof(*urb));
     urb->seqnum = ntohl(h->seqnum);
     urb->flags = ntohl(h->submit.transfer_flags);
     urb->length = length;
     urb->in = in;
     memcpy(urb->setup, h->submit.setup, 8);
-    if (!in && length && !recv_all(s->sock, urb->buf + HDR, length)) {
-        free(urb);
+    if (!in && length && !rx_read(rx, urb->buf + HDR, length)) {
+        urb_free(s, urb);
         return false;
     }
 
     endpoint_t *ep = find_endpoint(s, ntohl(h->ep), in);
     if (ep == NULL) {
         urb->status = -LINUX_EPIPE;
-        urb_reply(s, urb);
+        session_enqueue_reply(s, urb);
         return true;
     }
     if (ep->addr == 0 && intercept_control(s, urb)) {
+        return true;
+    }
+
+    if (ep_is_intr_in(ep)) {
+        urb_t *done_list = NULL;
+        urb_t **done_tail = &done_list;
+
+        xSemaphoreTake(s->lock, portMAX_DELAY);
+        ep->prefetch_armed = true;
+        if (ep->tail) {
+            ep->tail->next = urb;
+            ep->tail = urb;
+        } else {
+            ep->head = ep->tail = urb;
+        }
+        while (ep->staged_count > 0 && ep->head != NULL) {
+            staged_pkt_t *sp = &ep->staged[ep->staged_head];
+            urb_t *front = ep->head;
+            bool finished = ep_apply_intr_pkt(ep, front, sp->status, sp->data, sp->len);
+            ep->staged_head = (ep->staged_head + 1) % INTR_XFER_SLOTS;
+            ep->staged_count--;
+            if (finished) {
+                ep->head = front->next;
+                if (ep->head == NULL) {
+                    ep->tail = NULL;
+                }
+                front->next = NULL;
+                if (front->status == 0) {
+                    ep->n_ok++;
+                } else {
+                    ep->n_failed++;
+                    ep->prefetch_armed = false;
+                }
+                *done_tail = front;
+                done_tail = &front->next;
+            }
+        }
+        ep_pump_intr_in(ep);
+        xSemaphoreGive(s->lock);
+
+        session_enqueue_reply(s, done_list);
         return true;
     }
 
@@ -584,7 +1115,7 @@ static bool handle_submit(session_t *s, const wire_hdr_t *h)
 
     if (failed) {
         urb->status = -LINUX_EPIPE;
-        urb_reply(s, urb);
+        session_enqueue_reply(s, urb);
     }
     return true;
 }
@@ -603,10 +1134,12 @@ static void handle_unlink(session_t *s, const wire_hdr_t *h)
             // The callback answers once the stack lets go of the transfer.
             ep->active->unlinked = true;
             ep->active->unlink_seqnum = seqnum;
+            ep->active->status = -LINUX_ECONNRESET;
             s->n_unlinked++;
             if (ep->addr == 0) {
                 usbh_cancel_ep0(s->dev.hdl);
             } else {
+                ep->canceling = true;
                 usb_host_endpoint_halt(s->dev.hdl, ep->addr);
                 usb_host_endpoint_flush(s->dev.hdl, ep->addr);
             }
@@ -626,7 +1159,18 @@ static void handle_unlink(session_t *s, const wire_hdr_t *h)
             if (ep->tail == u) {
                 ep->tail = prev;
             }
+            u->next = NULL;
             queued = u;
+            if (ep_is_intr_in(ep) && ep->head == NULL) {
+                ep->prefetch_armed = false;
+                ep->staged_head = 0;
+                ep->staged_count = 0;
+                if (!ep->canceling && ep_any_xfer_busy(ep)) {
+                    ep->canceling = true;
+                    usb_host_endpoint_halt(s->dev.hdl, ep->addr);
+                    usb_host_endpoint_flush(s->dev.hdl, ep->addr);
+                }
+            }
             break;
         }
     }
@@ -639,14 +1183,18 @@ static void handle_unlink(session_t *s, const wire_hdr_t *h)
         s->n_unlinked++;
         queued->unlinked = true;
         queued->unlink_seqnum = seqnum;
-        urb_reply(s, queued);
+        queued->status = -LINUX_ECONNRESET;
+        session_enqueue_reply(s, queued);
         return;
     }
     // Already answered: tell the client there was nothing left to cancel.
-    wire_hdr_t r = { 0 };
-    r.command = htonl(RET_UNLINK);
-    r.seqnum = htonl(seqnum);
-    session_send(s, &r, sizeof(r));
+    urb_t *r = urb_alloc(s, 0);
+    if (r) {
+        r->unlinked = true;
+        r->unlink_seqnum = seqnum;
+        r->status = 0;
+        session_enqueue_reply(s, r);
+    }
 }
 
 // --------------------------------------------------------------------- stats
@@ -712,6 +1260,9 @@ static void stats_task(void *arg)
                                  ep->addr, (unsigned)ep->active->seqnum, (int)ep->active->in,
                                  (unsigned)ep->active->length, (unsigned)ep->active->done,
                                  (int)ep->active->unlinked);
+                    } else if (ep_any_xfer_busy(ep)) {
+                        ESP_LOGE(TAG, "  ep%02x intr_in busy head=%d staged=%u",
+                                 ep->addr, ep->head != NULL, (unsigned)ep->staged_count);
                     }
                 }
             }
@@ -737,6 +1288,21 @@ static void session_device_gone(void *arg)
     session_kill(arg);
 }
 
+static void session_free_endpoints(session_t *s)
+{
+    for (int i = 0; i < s->num_eps; i++) {
+        endpoint_t *ep = &s->ep[i];
+        for (int k = 0; k < INTR_XFER_SLOTS; k++) {
+            if (ep->xfer[k]) {
+                usb_host_transfer_free(ep->xfer[k]);
+                ep->xfer[k] = NULL;
+            }
+            free(ep->staged[k].data);
+            ep->staged[k].data = NULL;
+        }
+    }
+}
+
 static bool session_open_endpoints(session_t *s)
 {
     s->num_eps = 1 + s->dev.num_endpoints;
@@ -748,23 +1314,39 @@ static bool session_open_endpoints(session_t *s)
             ep->addr = 0;
             ep->type = USB_TRANSFER_TYPE_CTRL;
             ep->mps = s->dev.desc.bMaxPacketSize0;
+            ep->num_xfers = 1;
             size = 8 + round_up(CTRL_MAX_DATA, ep->mps);
         } else {
             const usbh_endpoint_t *src = &s->dev.ep[i - 1];
             ep->addr = src->addr;
             ep->type = src->type;
             ep->mps = src->mps ? src->mps : 8;
-            ep->chunk = ep->mps * (ep->type == USB_TRANSFER_TYPE_INTR ? INTR_CHUNK_PACKETS
-                                   : CHUNK_MAX_PACKETS);
-            size = ep->chunk;
+            if (ep_is_intr_in(ep)) {
+                ep->chunk = ep->mps;
+                ep->num_xfers = INTR_XFER_SLOTS;
+                size = ep->mps;
+                for (int k = 0; k < INTR_XFER_SLOTS; k++) {
+                    ep->staged[k].data = malloc(ep->mps);
+                    if (ep->staged[k].data == NULL) {
+                        return false;
+                    }
+                }
+            } else {
+                ep->chunk = ep->mps * (ep->type == USB_TRANSFER_TYPE_INTR ? INTR_CHUNK_PACKETS
+                                       : CHUNK_MAX_PACKETS);
+                ep->num_xfers = 1;
+                size = ep->chunk;
+            }
         }
-        if (usb_host_transfer_alloc(size, 0, &ep->xfer) != ESP_OK) {
-            return false;
+        for (int k = 0; k < ep->num_xfers; k++) {
+            if (usb_host_transfer_alloc(size, 0, &ep->xfer[k]) != ESP_OK) {
+                return false;
+            }
+            ep->xfer[k]->device_handle = s->dev.hdl;
+            ep->xfer[k]->bEndpointAddress = ep->addr;
+            ep->xfer[k]->callback = xfer_cb;
+            ep->xfer[k]->context = ep;
         }
-        ep->xfer->device_handle = s->dev.hdl;
-        ep->xfer->bEndpointAddress = ep->addr;
-        ep->xfer->callback = xfer_cb;
-        ep->xfer->context = ep;
     }
     return true;
 }
@@ -778,13 +1360,17 @@ static void session_close(session_t *s)
     s->dead = true;
     for (int i = 0; i < s->num_eps; i++) {
         endpoint_t *ep = &s->ep[i];
+        ep->prefetch_armed = false;
+        ep->staged_head = 0;
+        ep->staged_count = 0;
         while (ep->head) {
             urb_t *next = ep->head->next;
-            free(ep->head);
+            urb_free(s, ep->head);
             ep->head = next;
         }
         ep->tail = NULL;
-        if (ep->active) {
+        if (ep_any_xfer_busy(ep)) {
+            ep->canceling = true;
             if (ep->addr == 0) {
                 usbh_cancel_ep0(s->dev.hdl);
             } else {
@@ -795,9 +1381,18 @@ static void session_close(session_t *s)
     }
     xSemaphoreGive(s->lock);
 
-    for (int i = 0; i < 300 && s->in_flight > 0; i++) {
-        vTaskDelay(pdMS_TO_TICKS(10));
+    for (int i = 0; i < 3000 && s->in_flight > 0; i++) {
+        vTaskDelay(pdMS_TO_TICKS(1));
     }
+
+    if (s->tx_task) {
+        portENTER_CRITICAL(&s->tx_q_lock);
+        s->tx_stop = true;
+        portEXIT_CRITICAL(&s->tx_q_lock);
+        xTaskNotifyGive(s->tx_task);
+        xSemaphoreTake(s->tx_done, portMAX_DELAY);
+    }
+
     close(s->sock);
     if (s->in_flight > 0) {
         // The stack still owns a transfer that failed to cancel. Freeing
@@ -808,24 +1403,23 @@ static void session_close(session_t *s)
         return;
     }
 
-    for (int i = 0; i < s->num_eps; i++) {
-        usb_host_transfer_free(s->ep[i].xfer);
-    }
+    session_free_endpoints(s);
     usbh_unexport(&s->dev);
     ESP_LOGI(TAG, "%s: detached", s->dev.busid);
     vSemaphoreDelete(s->lock);
-    vSemaphoreDelete(s->tx_lock);
+    vSemaphoreDelete(s->tx_done);
     free(s);
 }
 
 static void session_task(void *arg)
 {
     session_t *s = arg;
+    sock_rx_t rx = { .sock = s->sock };
     wire_hdr_t h;
-    while (!s->dead && recv_all(s->sock, &h, sizeof(h))) {
+    while (!s->dead && rx_read(&rx, &h, sizeof(h))) {
         uint32_t command = ntohl(h.command);
         if (command == CMD_SUBMIT) {
-            if (!handle_submit(s, &h)) {
+            if (!handle_submit(s, &rx, &h)) {
                 break;
             }
         } else if (command == CMD_UNLINK) {
@@ -843,12 +1437,15 @@ static void session_task(void *arg)
 static bool start_session(int sock, const char *busid)
 {
     op_header_t op = { htons(USBIP_VERSION), htons(OP_REP_IMPORT), htonl(1) };
-    session_t *s = calloc(1, sizeof(session_t));
+    session_t *s = heap_caps_calloc(1, sizeof(session_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (s == NULL) {
         send_all(sock, &op, sizeof(op));
         return false;
     }
     s->sock = sock;
+    s->tx_q_lock = (portMUX_TYPE)portMUX_INITIALIZER_UNLOCKED;
+    s->pool_lock = (portMUX_TYPE)portMUX_INITIALIZER_UNLOCKED;
+    s->pool_free_mask = (1u << URB_POOL_COUNT) - 1u;
 
     esp_err_t err = usbh_export(busid, session_device_gone, s, &s->dev);
     if (err != ESP_OK) {
@@ -859,13 +1456,17 @@ static bool start_session(int sock, const char *busid)
     }
 
     s->lock = xSemaphoreCreateMutex();
-    s->tx_lock = xSemaphoreCreateMutex();
-    if (!s->lock || !s->tx_lock || !session_open_endpoints(s)) {
+    s->tx_done = xSemaphoreCreateBinary();
+    if (!s->lock || !s->tx_done || !session_open_endpoints(s)) {
         ESP_LOGE(TAG, "%s: out of memory", busid);
-        for (int i = 0; i < s->num_eps; i++) {
-            usb_host_transfer_free(s->ep[i].xfer);
-        }
+        session_free_endpoints(s);
         usbh_unexport(&s->dev);
+        if (s->lock) {
+            vSemaphoreDelete(s->lock);
+        }
+        if (s->tx_done) {
+            vSemaphoreDelete(s->tx_done);
+        }
         send_all(sock, &op, sizeof(op));
         free(s);
         return false;
@@ -881,6 +1482,13 @@ static bool start_session(int sock, const char *busid)
     struct timeval forever = { 0 };
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &forever, sizeof(forever));
 
+    if (xTaskCreatePinnedToCore(session_tx_task, "usbip_tx", 3072, s, TX_TASK_PRIO,
+                                &s->tx_task, SESSION_CORE) != pdPASS) {
+        s->tx_task = NULL;
+        session_close(s);
+        return true;
+    }
+
     ESP_LOGI(TAG, "%s: attached", busid);
     sessions_set(NULL, s);
     if (xTaskCreatePinnedToCore(session_task, "usbip_dev", 4096, s, SESSION_TASK_PRIO,
@@ -892,9 +1500,12 @@ static bool start_session(int sock, const char *busid)
 
 static void handle_connection(int sock)
 {
-    int one = 1;
+    int one = 1, keep_idle = 5, keep_intvl = 1, keep_cnt = 3;
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    setsockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, &keep_idle, sizeof(keep_idle));
+    setsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, &keep_intvl, sizeof(keep_intvl));
+    setsockopt(sock, IPPROTO_TCP, TCP_KEEPCNT, &keep_cnt, sizeof(keep_cnt));
     struct timeval timeout = { .tv_sec = 3 };
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
