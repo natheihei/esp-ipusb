@@ -15,9 +15,11 @@
 #include "usbh.h"
 
 // Network tasks stay on core 0 (the ESP-IDF default); everything USB runs here.
+// Priorities sit above session RX/TX tasks so USB events and transfer callbacks
+// preempt socket work immediately on every 1 ms USB frame.
 #define USB_CORE            1
-#define HOST_TASK_PRIO      6
-#define CLIENT_TASK_PRIO    5
+#define HOST_TASK_PRIO      21
+#define CLIENT_TASK_PRIO    20
 
 // The ESP32-S3 controller has this many host channels, and the stack holds one
 // for every open endpoint (hcd_pipe_alloc in espressif/usb), control endpoints
