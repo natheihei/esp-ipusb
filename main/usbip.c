@@ -13,6 +13,7 @@
 #include "freertos/task.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "lwip/sockets.h"
 #include "usb/usb_host.h"
 
@@ -51,17 +52,30 @@
 #define INTR_CHUNK_PACKETS  16
 
 // Interrupt IN endpoints use two single-packet transfers matching HCD's
-// hardware double-buffering (NUM_BUFFERS = 2), plus a 2-packet lossless
-// staging ring so 1 ms devices never miss a USB frame across network RTT.
-#define INTR_XFER_SLOTS     2
+// hardware double-buffering (NUM_BUFFERS = 2), a 3-deep lossless internal-SRAM
+// staging ring, and 1 ms anti-phase reply pacing so Windows hidclass's
+// 2 ping-pong IRPs stay spaced ~1 ms apart instead of clumping into 0.02 ms pairs.
+#define INTR_XFER_SLOTS         2
+#define INTR_STAGE_SLOTS        4
+#define INTR_PREFETCH_DEPTH     3
+#define INTR_PACE_STEADY_MIN_US 750
+#define INTR_PACE_STEADY_TGT_US 1000
+#define INTR_PACE_CATCH_MIN_US  500
+#define INTR_PACE_CATCH_TGT_US  600
 
 // Pre-allocated internal-SRAM pool for small URBs (HID IN/OUT, control, unlink)
 // to avoid per-transfer heap lock contention at 1 kHz+.
 #define URB_POOL_DATA       128
 #define URB_POOL_COUNT      16
 
-// Buffered socket reader size for coalesced commands and small OUT payloads.
+// Buffered socket reader and zero-delay reply batcher sizes for coalesced packets.
 #define SOCK_RX_BUF         512
+#define TX_BATCH_BUF        1440
+
+// IP Precedence 7 (CS7 / UP 7) maps to 802.11 WMM AC_VO (CWmin=3, CWmax=7,
+// AIFSN=2: minimum contention backoff with immediate non-AMPDU ACK) and
+// highest DiffServ priority on wired switches.
+#define USBIP_IP_TOS        0xe0
 
 // Maximum number of distinct (interface, type, report ID) entries tracked per
 // imported HID device so over-length GET_REPORT requests can be clamped to the
@@ -183,7 +197,7 @@ struct session;
 // One endpoint of the imported device.
 // Non-interrupt-IN endpoints keep one URB in flight so multi-chunk URBs never
 // interleave. Interrupt IN endpoints double-buffer two 1-packet transfers into
-// a 2-packet lossless staging ring so every 1 ms USB SOF is serviced on time.
+// a 3-packet lossless staging ring so every 1 ms USB SOF is serviced on time.
 typedef struct {
     struct session *sess;
     uint8_t addr;           // 0 = control endpoint
@@ -198,7 +212,9 @@ typedef struct {
     bool canceling;
     uint8_t staged_head;
     uint8_t staged_count;
-    staged_pkt_t staged[INTR_XFER_SLOTS];
+    staged_pkt_t staged[INTR_STAGE_SLOTS];
+    int64_t last_reply_us;
+    esp_timer_handle_t pace_timer;
     urb_t *active;
     urb_t *head, *tail;
     uint32_t n_ok, n_failed;            // URBs answered, for the periodic log
@@ -213,7 +229,10 @@ typedef struct session {
     SemaphoreHandle_t tx_done;
     portMUX_TYPE tx_q_lock;
     urb_t *tx_head, *tx_tail;
+    volatile bool tx_notify_deferred;
+    volatile bool pace_due;
     volatile bool tx_stop;
+    uint8_t tx_batch[TX_BATCH_BUF] __attribute__((aligned(4)));
     portMUX_TYPE pool_lock;
     uint32_t pool_free_mask;
     uint8_t pool_mem[URB_POOL_COUNT][URB_SLOT_SIZE] __attribute__((aligned(4)));
@@ -260,7 +279,9 @@ static bool recv_all(int sock, void *buf, size_t len)
     return true;
 }
 
-static bool rx_read(sock_rx_t *rx, void *dst, size_t need)
+static inline void session_flush_tx(session_t *s);
+
+static bool rx_read(session_t *s, sock_rx_t *rx, void *dst, size_t need)
 {
     uint8_t *p = dst;
     while (need > 0) {
@@ -273,6 +294,9 @@ static bool rx_read(sock_rx_t *rx, void *dst, size_t need)
             need -= copy;
             continue;
         }
+        // Flush any replies queued while draining the buffered packet before
+        // entering lwIP or blocking in recv().
+        session_flush_tx(s);
         if (need >= sizeof(rx->buf)) {
             return recv_all(rx->sock, p, need);
         }
@@ -539,7 +563,7 @@ static void session_kill(session_t *s)
     shutdown(s->sock, SHUT_RDWR);   // wakes the session task out of recv()
 }
 
-static bool urb_send_wire(session_t *s, urb_t *urb)
+static size_t urb_prepare_wire(urb_t *urb)
 {
     wire_hdr_t *h = (wire_hdr_t *)urb->buf;
     size_t len = HDR;
@@ -557,12 +581,16 @@ static bool urb_send_wire(session_t *s, urb_t *urb)
             len += urb->done;
         }
     }
-    return send_all(s->sock, urb->buf, len);
+    return len;
 }
 
 // Queues one or more completed URBs for the per-session TX task so the USB
 // client task never blocks inside send() across 1 ms USB SOF boundaries.
-static void session_enqueue_reply(session_t *s, urb_t *list)
+// When `notify_now` is false, session_task is still draining bytes already in
+// its user-space RX buffer and will wake `tx_task` via session_flush_tx()
+// before calling recv(), letting coalesced commands submit to USB first and
+// coalesced replies leave in a single TCP segment.
+static void session_queue_reply(session_t *s, urb_t *list, bool notify_now)
 {
     if (list == NULL) {
         return;
@@ -582,6 +610,7 @@ static void session_enqueue_reply(session_t *s, urb_t *list)
             s->tx_head = list;
         }
         s->tx_tail = last;
+        s->tx_notify_deferred = !notify_now;
     }
     portEXIT_CRITICAL(&s->tx_q_lock);
 
@@ -593,32 +622,160 @@ static void session_enqueue_reply(session_t *s, urb_t *list)
         }
         return;
     }
-    xTaskNotifyGive(s->tx_task);
+    if (notify_now) {
+        xTaskNotifyGive(s->tx_task);
+    }
+}
+
+static void session_enqueue_reply(session_t *s, urb_t *list)
+{
+    session_queue_reply(s, list, true);
+}
+
+static inline void session_flush_tx(session_t *s)
+{
+    if (!s->tx_notify_deferred) {
+        return;
+    }
+    bool notify = false;
+    portENTER_CRITICAL(&s->tx_q_lock);
+    if (s->tx_notify_deferred) {
+        s->tx_notify_deferred = false;
+        notify = (s->tx_head != NULL && !s->dead && !s->tx_stop);
+    }
+    portEXIT_CRITICAL(&s->tx_q_lock);
+    if (notify) {
+        xTaskNotifyGive(s->tx_task);
+    }
+}
+
+static void ep_pump_intr_in(endpoint_t *ep);
+static void ep_drain_staged_intr(endpoint_t *ep, int64_t now_us, urb_t ***tail);
+
+static void intr_pace_timer_cb(void *arg)
+{
+    session_t *s = arg;
+    bool notify = false;
+    portENTER_CRITICAL(&s->tx_q_lock);
+    if (!s->dead && !s->tx_stop) {
+        s->pace_due = true;
+        notify = true;
+    }
+    portEXIT_CRITICAL(&s->tx_q_lock);
+    if (notify && s->tx_task) {
+        xTaskNotifyGive(s->tx_task);
+    }
 }
 
 static void session_tx_task(void *arg)
 {
     session_t *s = arg;
     while (1) {
+        bool pace_due = false;
+        portENTER_CRITICAL(&s->tx_q_lock);
+        if (s->pace_due) {
+            s->pace_due = false;
+            pace_due = !s->dead && !s->tx_stop;
+        }
+        portEXIT_CRITICAL(&s->tx_q_lock);
+
+        if (pace_due) {
+            urb_t *paced = NULL;
+            urb_t **ptail = &paced;
+            xSemaphoreTake(s->lock, portMAX_DELAY);
+            if (!s->dead) {
+                int64_t now_us = esp_timer_get_time();
+                for (int i = 1; i < s->num_eps; i++) {
+                    endpoint_t *ep = &s->ep[i];
+                    if (ep_is_intr_in(ep) && ep->staged_count > 0 && ep->head != NULL) {
+                        ep_drain_staged_intr(ep, now_us, &ptail);
+                        ep_pump_intr_in(ep);
+                    }
+                }
+            }
+            xSemaphoreGive(s->lock);
+            if (paced) {
+                urb_t *last = paced;
+                while (last->next) {
+                    last = last->next;
+                }
+                bool drop = false;
+                portENTER_CRITICAL(&s->tx_q_lock);
+                if (s->dead || s->tx_stop) {
+                    drop = true;
+                } else {
+                    if (s->tx_tail) {
+                        s->tx_tail->next = paced;
+                    } else {
+                        s->tx_head = paced;
+                    }
+                    s->tx_tail = last;
+                }
+                portEXIT_CRITICAL(&s->tx_q_lock);
+                if (drop) {
+                    while (paced) {
+                        urb_t *next = paced->next;
+                        urb_free(s, paced);
+                        paced = next;
+                    }
+                }
+            }
+        }
+
         portENTER_CRITICAL(&s->tx_q_lock);
         urb_t *list = s->tx_head;
         s->tx_head = s->tx_tail = NULL;
+        bool need_pace = s->pace_due && !s->dead && !s->tx_stop;
         bool stop = s->tx_stop;
         portEXIT_CRITICAL(&s->tx_q_lock);
 
+        if (list == NULL) {
+            if (need_pace) {
+                continue;
+            }
+            if (stop) {
+                break;
+            }
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            continue;
+        }
+
         while (list) {
             urb_t *urb = list;
-            list = urb->next;
-            urb->next = NULL;
-            if (!s->dead && !urb_send_wire(s, urb)) {
+            size_t len = urb_prepare_wire(urb);
+
+            // Single reply or large URB: send directly from urb->buf with zero copy.
+            if (urb->next == NULL || len > sizeof(s->tx_batch)) {
+                list = urb->next;
+                urb->next = NULL;
+                if (!s->dead && !send_all(s->sock, urb->buf, len)) {
+                    session_kill(s);
+                }
+                urb_free(s, urb);
+                continue;
+            }
+
+            // Multiple small replies are ready right now: pack up to one TCP MSS
+            // so TCP_NODELAY emits a single segment / 802.11 MPDU with zero wait.
+            size_t batch_len = 0;
+            while (list) {
+                urb = list;
+                size_t ulen = (batch_len == 0) ? len : urb_prepare_wire(urb);
+                if (batch_len > 0 && batch_len + ulen > sizeof(s->tx_batch)) {
+                    break;
+                }
+                list = urb->next;
+                urb->next = NULL;
+                if (!s->dead) {
+                    memcpy(s->tx_batch + batch_len, urb->buf, ulen);
+                    batch_len += ulen;
+                }
+                urb_free(s, urb);
+            }
+            if (!s->dead && batch_len > 0 && !send_all(s->sock, s->tx_batch, batch_len)) {
                 session_kill(s);
             }
-            urb_free(s, urb);
         }
-        if (stop) {
-            break;
-        }
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     }
     xSemaphoreGive(s->tx_done);
     vTaskDelete(NULL);
@@ -635,7 +792,7 @@ static void ep_pump_intr_in(endpoint_t *ep)
     if (s->dead || ep->canceling) {
         return;
     }
-    int desired = ep->prefetch_armed ? INTR_XFER_SLOTS : (ep->head ? 1 : 0);
+    int desired = ep->prefetch_armed ? INTR_PREFETCH_DEPTH : (ep->head ? 1 : 0);
     int in_flight_ep = 0;
     for (int i = 0; i < ep->num_xfers; i++) {
         if (ep->xfer_busy[i]) {
@@ -688,6 +845,51 @@ static bool ep_apply_intr_pkt(const endpoint_t *ep, urb_t *urb, int pkt_status,
         return false;
     }
     return true;
+}
+
+// Drains staged Interrupt IN packets into waiting URBs on ep->head while
+// keeping consecutive completions spaced by ~1 ms so Windows hidclass's two
+// ping-pong IRPs stay anti-phased instead of locking into 0.02 ms clumps.
+// Call with s->lock held.
+static void ep_drain_staged_intr(endpoint_t *ep, int64_t now_us, urb_t ***tail)
+{
+    while (ep->staged_count > 0 && ep->head != NULL) {
+        int64_t elapsed = now_us - ep->last_reply_us;
+        bool catchup = (ep->head->next != NULL);
+        int64_t min_us = catchup ? INTR_PACE_CATCH_MIN_US : INTR_PACE_STEADY_MIN_US;
+        int64_t tgt_us = catchup ? INTR_PACE_CATCH_TGT_US : INTR_PACE_STEADY_TGT_US;
+        if (elapsed < min_us) {
+            if (ep->pace_timer && !esp_timer_is_active(ep->pace_timer)) {
+                uint64_t wait_us = (uint64_t)(tgt_us - (elapsed > 0 ? elapsed : 0));
+                esp_timer_start_once(ep->pace_timer, wait_us);
+            }
+            return;
+        }
+        if (ep->pace_timer && esp_timer_is_active(ep->pace_timer)) {
+            esp_timer_stop(ep->pace_timer);
+        }
+        staged_pkt_t *sp = &ep->staged[ep->staged_head];
+        urb_t *front = ep->head;
+        bool done = ep_apply_intr_pkt(ep, front, sp->status, sp->data, sp->len);
+        ep->staged_head = (ep->staged_head + 1) % INTR_STAGE_SLOTS;
+        ep->staged_count--;
+        if (done) {
+            ep->head = front->next;
+            if (ep->head == NULL) {
+                ep->tail = NULL;
+            }
+            front->next = NULL;
+            if (front->status == 0) {
+                ep->n_ok++;
+            } else {
+                ep->n_failed++;
+                ep->prefetch_armed = false;
+            }
+            ep->last_reply_us = now_us;
+            **tail = front;
+            *tail = &front->next;
+        }
+    }
 }
 
 // Submits the next chunk of a non-interrupt-IN endpoint's active URB.
@@ -779,6 +981,9 @@ static void resync_endpoint(session_t *s, uint8_t addr)
             ep->prefetch_armed = false;
             ep->staged_head = 0;
             ep->staged_count = 0;
+            if (ep->pace_timer) {
+                esp_timer_stop(ep->pace_timer);
+            }
             if (ep_any_xfer_busy(ep)) {
                 ep->canceling = true;
             }
@@ -844,24 +1049,8 @@ static void xfer_cb(usb_transfer_t *t)
             ep->prefetch_armed = false;
         }
 
-        if (ep->head != NULL) {
-            urb_t *front = ep->head;
-            if (ep_apply_intr_pkt(ep, front, status, t->data_buffer, got)) {
-                ep->head = front->next;
-                if (ep->head == NULL) {
-                    ep->tail = NULL;
-                }
-                front->next = NULL;
-                if (front->status == 0) {
-                    ep->n_ok++;
-                } else {
-                    ep->n_failed++;
-                }
-                *tail = front;
-                tail = &front->next;
-            }
-        } else if (!s->dead && !ep->canceling && ep->staged_count < INTR_XFER_SLOTS) {
-            uint8_t idx = (ep->staged_head + ep->staged_count) % INTR_XFER_SLOTS;
+        if (!s->dead && !ep->canceling && ep->staged_count < INTR_STAGE_SLOTS) {
+            uint8_t idx = (ep->staged_head + ep->staged_count) % INTR_STAGE_SLOTS;
             staged_pkt_t *sp = &ep->staged[idx];
             sp->status = status;
             sp->len = (uint16_t)got;
@@ -869,6 +1058,9 @@ static void xfer_cb(usb_transfer_t *t)
                 memcpy(sp->data, t->data_buffer, got);
             }
             ep->staged_count++;
+        }
+        if (!s->dead && !ep->canceling) {
+            ep_drain_staged_intr(ep, esp_timer_get_time(), &tail);
         }
 
         ep_pump_intr_in(ep);
@@ -989,7 +1181,7 @@ static endpoint_t *find_endpoint(session_t *s, uint32_t number, bool in)
 
 // Requests the host stack has already dealt with, or that must not reach the
 // device as they are. Returns true if the URB was answered here.
-static bool intercept_control(session_t *s, urb_t *urb)
+static bool intercept_control(session_t *s, urb_t *urb, bool notify_now)
 {
     uint8_t type = urb->setup[0], request = urb->setup[1];
     uint16_t value = urb->setup[2] | (urb->setup[3] << 8);
@@ -1015,7 +1207,7 @@ static bool intercept_control(session_t *s, urb_t *urb)
         }
         return false;
     }
-    session_enqueue_reply(s, urb);
+    session_queue_reply(s, urb, notify_now);
     return true;
 }
 
@@ -1041,18 +1233,19 @@ static bool handle_submit(session_t *s, sock_rx_t *rx, const wire_hdr_t *h)
     urb->length = length;
     urb->in = in;
     memcpy(urb->setup, h->submit.setup, 8);
-    if (!in && length && !rx_read(rx, urb->buf + HDR, length)) {
+    if (!in && length && !rx_read(s, rx, urb->buf + HDR, length)) {
         urb_free(s, urb);
         return false;
     }
+    bool notify_now = (rx->pos >= rx->len);
 
     endpoint_t *ep = find_endpoint(s, ntohl(h->ep), in);
     if (ep == NULL) {
         urb->status = -LINUX_EPIPE;
-        session_enqueue_reply(s, urb);
+        session_queue_reply(s, urb, notify_now);
         return true;
     }
-    if (ep->addr == 0 && intercept_control(s, urb)) {
+    if (ep->addr == 0 && intercept_control(s, urb, notify_now)) {
         return true;
     }
 
@@ -1068,28 +1261,7 @@ static bool handle_submit(session_t *s, sock_rx_t *rx, const wire_hdr_t *h)
         } else {
             ep->head = ep->tail = urb;
         }
-        while (ep->staged_count > 0 && ep->head != NULL) {
-            staged_pkt_t *sp = &ep->staged[ep->staged_head];
-            urb_t *front = ep->head;
-            bool finished = ep_apply_intr_pkt(ep, front, sp->status, sp->data, sp->len);
-            ep->staged_head = (ep->staged_head + 1) % INTR_XFER_SLOTS;
-            ep->staged_count--;
-            if (finished) {
-                ep->head = front->next;
-                if (ep->head == NULL) {
-                    ep->tail = NULL;
-                }
-                front->next = NULL;
-                if (front->status == 0) {
-                    ep->n_ok++;
-                } else {
-                    ep->n_failed++;
-                    ep->prefetch_armed = false;
-                }
-                *done_tail = front;
-                done_tail = &front->next;
-            }
-        }
+        ep_drain_staged_intr(ep, esp_timer_get_time(), &done_tail);
         ep_pump_intr_in(ep);
         xSemaphoreGive(s->lock);
 
@@ -1115,12 +1287,12 @@ static bool handle_submit(session_t *s, sock_rx_t *rx, const wire_hdr_t *h)
 
     if (failed) {
         urb->status = -LINUX_EPIPE;
-        session_enqueue_reply(s, urb);
+        session_queue_reply(s, urb, notify_now);
     }
     return true;
 }
 
-static void handle_unlink(session_t *s, const wire_hdr_t *h)
+static void handle_unlink(session_t *s, const wire_hdr_t *h, bool notify_now)
 {
     uint32_t seqnum = ntohl(h->seqnum);
     uint32_t target = ntohl(h->unlink.seqnum);
@@ -1165,6 +1337,9 @@ static void handle_unlink(session_t *s, const wire_hdr_t *h)
                 ep->prefetch_armed = false;
                 ep->staged_head = 0;
                 ep->staged_count = 0;
+                if (ep->pace_timer) {
+                    esp_timer_stop(ep->pace_timer);
+                }
                 if (!ep->canceling && ep_any_xfer_busy(ep)) {
                     ep->canceling = true;
                     usb_host_endpoint_halt(s->dev.hdl, ep->addr);
@@ -1184,7 +1359,7 @@ static void handle_unlink(session_t *s, const wire_hdr_t *h)
         queued->unlinked = true;
         queued->unlink_seqnum = seqnum;
         queued->status = -LINUX_ECONNRESET;
-        session_enqueue_reply(s, queued);
+        session_queue_reply(s, queued, notify_now);
         return;
     }
     // Already answered: tell the client there was nothing left to cancel.
@@ -1193,7 +1368,7 @@ static void handle_unlink(session_t *s, const wire_hdr_t *h)
         r->unlinked = true;
         r->unlink_seqnum = seqnum;
         r->status = 0;
-        session_enqueue_reply(s, r);
+        session_queue_reply(s, r, notify_now);
     }
 }
 
@@ -1297,8 +1472,15 @@ static void session_free_endpoints(session_t *s)
                 usb_host_transfer_free(ep->xfer[k]);
                 ep->xfer[k] = NULL;
             }
+        }
+        for (int k = 0; k < INTR_STAGE_SLOTS; k++) {
             free(ep->staged[k].data);
             ep->staged[k].data = NULL;
+        }
+        if (ep->pace_timer) {
+            esp_timer_stop(ep->pace_timer);
+            esp_timer_delete(ep->pace_timer);
+            ep->pace_timer = NULL;
         }
     }
 }
@@ -1325,11 +1507,20 @@ static bool session_open_endpoints(session_t *s)
                 ep->chunk = ep->mps;
                 ep->num_xfers = INTR_XFER_SLOTS;
                 size = ep->mps;
-                for (int k = 0; k < INTR_XFER_SLOTS; k++) {
-                    ep->staged[k].data = malloc(ep->mps);
+                for (int k = 0; k < INTR_STAGE_SLOTS; k++) {
+                    ep->staged[k].data = heap_caps_malloc(ep->mps, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
                     if (ep->staged[k].data == NULL) {
                         return false;
                     }
+                }
+                const esp_timer_create_args_t targs = {
+                    .callback = intr_pace_timer_cb,
+                    .arg = s,
+                    .dispatch_method = ESP_TIMER_TASK,
+                    .name = "intr_pace",
+                };
+                if (esp_timer_create(&targs, &ep->pace_timer) != ESP_OK) {
+                    return false;
                 }
             } else {
                 ep->chunk = ep->mps * (ep->type == USB_TRANSFER_TYPE_INTR ? INTR_CHUNK_PACKETS
@@ -1363,6 +1554,9 @@ static void session_close(session_t *s)
         ep->prefetch_armed = false;
         ep->staged_head = 0;
         ep->staged_count = 0;
+        if (ep->pace_timer) {
+            esp_timer_stop(ep->pace_timer);
+        }
         while (ep->head) {
             urb_t *next = ep->head->next;
             urb_free(s, ep->head);
@@ -1416,19 +1610,20 @@ static void session_task(void *arg)
     session_t *s = arg;
     sock_rx_t rx = { .sock = s->sock };
     wire_hdr_t h;
-    while (!s->dead && rx_read(&rx, &h, sizeof(h))) {
+    while (!s->dead && rx_read(s, &rx, &h, sizeof(h))) {
         uint32_t command = ntohl(h.command);
         if (command == CMD_SUBMIT) {
             if (!handle_submit(s, &rx, &h)) {
                 break;
             }
         } else if (command == CMD_UNLINK) {
-            handle_unlink(s, &h);
+            handle_unlink(s, &h, rx.pos >= rx.len);
         } else {
             ESP_LOGE(TAG, "unknown command %u", (unsigned)command);
             break;
         }
     }
+    session_flush_tx(s);
     session_close(s);
     vTaskDelete(NULL);
 }
@@ -1500,8 +1695,9 @@ static bool start_session(int sock, const char *busid)
 
 static void handle_connection(int sock)
 {
-    int one = 1, keep_idle = 5, keep_intvl = 1, keep_cnt = 3;
+    int one = 1, tos = USBIP_IP_TOS, keep_idle = 5, keep_intvl = 1, keep_cnt = 3;
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    setsockopt(sock, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
     setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
     setsockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, &keep_idle, sizeof(keep_idle));
     setsockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, &keep_intvl, sizeof(keep_intvl));
