@@ -18,7 +18,6 @@ Two metrics matter on a force-feedback rig:
 | **Force feedback** (`Game → Motor`) | ~0.6 / 1.0 / 1.1 ms | **~1.4 / 1.9 / 2.2 ms** | **~1.6 / 3.0 / ~8 ms** |
 | **Input age** (`Wheel → PC Memory`) | ~0.6 / 1.0 / 1.1 ms | **~1.4 / 1.9 / 2.2 ms** | **~2.2 / 4.2 / ~13 ms** |
 | **Added closed-loop delay vs. USB** | baseline | **+1.6 ms** *(+2.2 ms p99)* | **+2.6 ms** *(+5.2 ms p90)* |
-| **Max synchronous FFB rate** | 1,000 Hz | **~450 Hz** | **~350–380 Hz** |
 
 Ethernet adds **+0.8 ms** one-way with tight p99 bounds. Wi-Fi is nearly as fast 90% of the time (**+1.0 ms** FFB one-way), with ~8–13 ms p99 spikes from shared 2.4 GHz airtime.
 
