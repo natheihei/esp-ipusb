@@ -280,6 +280,7 @@ bool net_start(void)
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        esp_wifi_set_ps(WIFI_PS_NONE);
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         const wifi_event_sta_disconnected_t *d = data;
@@ -290,8 +291,17 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         const ip_event_got_ip_t *e = data;
         wifi_ap_record_t ap = { 0 };
         esp_wifi_sta_get_ap_info(&ap);
-        ESP_LOGI(TAG, "Wi-Fi up, address " IPSTR ", channel %d, signal %d dBm",
-                 IP2STR(&e->ip_info.ip), ap.primary, ap.rssi);
+        // Back off TX power at ultra-close range (e.g. -17 dBm on a desk
+        // hotspot) to prevent 2.4 GHz LNA saturation on 64-QAM (MCS7), while
+        // scaling up to full 20 dBm at normal room/house distances.
+        int8_t tx_qdbm = (ap.rssi > -28) ? 28 : ((ap.rssi > -36) ? 44 : ((ap.rssi > -45) ? 60 : 80));
+        esp_wifi_set_max_tx_power(tx_qdbm);
+        esp_wifi_get_max_tx_power(&tx_qdbm);
+        const char *bw = ap.second == WIFI_SECOND_CHAN_NONE ? "HT20" : "HT40";
+        const char *phy = ap.phy_11n ? "11n" : (ap.phy_11g ? "11g" : "11b");
+        ESP_LOGI(TAG, "Wi-Fi up, address " IPSTR ", channel %d (%s, %s), signal %d dBm, tx %d.%d dBm",
+                 IP2STR(&e->ip_info.ip), ap.primary, bw, phy, ap.rssi,
+                 tx_qdbm / 4, (tx_qdbm % 4) * 25);
     }
 }
 
@@ -316,6 +326,9 @@ bool net_start(void)
 
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init));
+    // Keep Wi-Fi config in RAM so runtime mode/bandwidth setup never stalls
+    // non-IRAM tasks with NVS flash writes (PHY RF calibration still uses NVS).
+    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi_event, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_wifi_event, NULL));
 
@@ -326,14 +339,21 @@ bool net_start(void)
             // On a mesh network, pick the strongest access point, not the first one heard.
             .scan_method = WIFI_ALL_CHANNEL_SCAN,
             .sort_method = WIFI_CONNECT_AP_BY_SIGNAL,
+            .failure_retry_cnt = 3,
+            .max_bandwidth_negotiation_enabled_2g = 1,
         },
     };
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_protocol(WIFI_IF_STA,
+                                          WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N));
+    ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW40));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &config));
-    ESP_ERROR_CHECK(esp_wifi_start());
 
     // The default modem sleep parks the radio between beacons and adds tens of
-    // milliseconds to every packet. Latency is the point of this project.
+    // milliseconds to every packet. Disable it before and after start so the
+    // radio stays awake from the very first association frame.
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+    ESP_ERROR_CHECK(esp_wifi_start());
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
     return true;
 }

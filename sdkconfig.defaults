@@ -3,6 +3,7 @@ CONFIG_IDF_TARGET="esp32s3"
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
 CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
 
@@ -12,13 +13,15 @@ CONFIG_ESP32S3_DATA_CACHE_64KB=y
 CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
 
 # PSRAM holds large transfers on their way to or from the network. malloc()
-# puts allocations above 16 KB there by default.
+# puts allocations above 16 KB there by default, keeping Wi-Fi and lwIP packet
+# buffers in fast internal SRAM.
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_80M=y
 
-# 1 ms scheduler tick instead of 10 ms.
+# 1 ms scheduler tick instead of 10 ms, with FreeRTOS hot paths in IRAM.
 CONFIG_FREERTOS_HZ=1000
+CONFIG_FREERTOS_IN_IRAM=y
 
 # Devices sit behind an external hub. The filter callback is how a second hub
 # behind it is turned away (enum_filter_cb in main/usbh.c).
@@ -29,14 +32,37 @@ CONFIG_USB_HOST_ENABLE_ENUM_FILTER_CALLBACK=y
 # (or change it in idf.py menuconfig) to build for Wi-Fi instead.
 CONFIG_IPUSB_NET_ETH=y
 
-# Keep lwIP on core 0 so core 1 stays dedicated to USB and USB/IP, and use
-# lwIP core locking + IRAM placement to eliminate per-packet task switches.
+# Wi-Fi tuning (used when CONFIG_IPUSB_NET_WIFI=y): pin the Wi-Fi driver task to
+# core 0 alongside lwIP, place TX/RX MAC paths in IRAM, pre-allocate 25 static
+# RX and 24 static TX internal-SRAM DMA buffers (zero per-packet malloc/free),
+# and disable 802.11n A-MPDU aggregation/reorder buffering (which otherwise adds
+# ~4.3 ms median TX aggregation hold on sub-100 B 1 kHz HID frames).
+CONFIG_ESP_WIFI_TASK_PINNED_TO_CORE_0=y
+CONFIG_ESP_WIFI_IRAM_OPT=y
+CONFIG_ESP_WIFI_EXTRA_IRAM_OPT=y
+CONFIG_ESP_WIFI_RX_IRAM_OPT=y
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=25
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=64
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER=y
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=24
+CONFIG_ESP_WIFI_AMPDU_TX_ENABLED=n
+CONFIG_ESP_WIFI_AMPDU_RX_ENABLED=n
+CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=n
+
+# Keep lwIP on core 0 so core 1 stays dedicated to USB and USB/IP, use lwIP core
+# locking + IRAM placement to eliminate per-packet task switches, and size TCP
+# windows/queues for both 1 kHz small-segment bursts and 64 KB bulk URBs.
 CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y
 CONFIG_LWIP_TCPIP_CORE_LOCKING=y
 CONFIG_LWIP_TCPIP_CORE_LOCKING_INPUT=y
 CONFIG_LWIP_IRAM_OPTIMIZATION=y
 CONFIG_LWIP_EXTRA_IRAM_OPTIMIZATION=y
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=65535
+CONFIG_LWIP_TCP_WND_DEFAULT=65535
 CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64
-CONFIG_LWIP_TCP_RECVMBOX_SIZE=32
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=64
+CONFIG_LWIP_TCP_SACK_OUT=y
+CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS=8
+CONFIG_LWIP_TCP_TMR_INTERVAL=50
 CONFIG_SPI_MASTER_IN_IRAM=y
 CONFIG_GPIO_CTRL_FUNC_IN_IRAM=y
